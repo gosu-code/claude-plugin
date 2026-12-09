@@ -2,7 +2,7 @@
 allowed-tools: Bash(gh auth:*), Bash(claude mcp:*), Bash(uname:*), Bash(test:*), Bash(mkdir:*), Bash(cp:*), Bash(chmod:*), Bash(ls:*), Bash(unzip:*), Bash(rm:*), Bash(head:*), Bash(git lfs version), Bash(git lfs pull:*), Bash(git -C ~/.claude/plugins/marketplaces/gosu-code lfs pull:*), Bash(xattr:*), Bash(codesign:*)
 argument-hint: [--help|--update]
 description: Install and configure the Gosu MCP server
-model: claude-haiku-4-5
+model: haiku
 ---
 Install and configure the gosu MCP server using the bundled native binaries and GitHub CLI authentication. Usage: `/install-gosu-model-context-protocol`
 User prompt: $ARGUMENTS

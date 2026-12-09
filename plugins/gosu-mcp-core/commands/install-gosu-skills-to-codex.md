@@ -2,7 +2,7 @@
 allowed-tools: Bash(find:*), Bash(cp:*), Bash(mkdir:*), Bash(ls:*), Bash(test:*), Bash(rm:*)
 argument-hint: [skill-name] [--help]
 description: Install gosu-mcp-core skills to Codex CLI (~/.codex/skills)
-model: claude-haiku-4-5
+model: haiku
 ---
 Install gosu-mcp-core skills to Codex CLI user directory (~/.codex/skills). Skills are reusable bundles with SKILL.md instructions and optional scripts/resources. Usage: `/install-gosu-skills-to-codex [skill-name]` or `/install-gosu-skills-to-codex` to install all.
 
@@ -35,7 +35,7 @@ When $ARGUMENTS contains `--help`, `-h`, or `--usage`, print the usage instructi
 
   **Phase 3: Discover Available Skills**
 
-- List all skill directories: `find ~/.claude/plugins/marketplaces/gosu-code/plugins/gosu-mcp-core/skills -maxdepth 1 -type d | tail -n +2`
+- List all skill directories: `find ~/.claude/plugins/marketplaces/gosu-code/plugins/gosu-mcp-core/skills -mindepth 1 -maxdepth 1 -type d`
 - Expected skills to be found:
   - `git-worktree` - Git worktree management utility
   - `github-pr-utils` - GitHub pull request utilities
@@ -100,7 +100,7 @@ When $ARGUMENTS contains `--help`, `-h`, or `--usage`, print the usage instructi
 
 6. **Error Handling**:
 
-- If plugin directory doesn't exist: suggest running `/install-gosu-model-context-protocol` first
+- If plugin directory doesn't exist: tell the user to install (or reinstall) the `gosu-mcp-core` plugin
 - If skill name is invalid: list available skills
 - If target directory creation fails: check permissions and suggest manual creation
 - If copy operation fails: display specific error and suggest checking disk space/permissions

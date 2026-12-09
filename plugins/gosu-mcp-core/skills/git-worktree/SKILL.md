@@ -12,7 +12,6 @@ This skill provides tools for creating and managing Git worktrees, handling both
 - Copy over selected git-ignored files and directories (e.g., node_modules, .env, .venv, vendor, etc.)
 - Create symbolic links for local settings (e.g., .claude/settings.local.json)
 - Optionally copy staged, modified, or untracked files into the new worktree
-- Copy a plan/description file into the worktree for agent-based workflows
 - Change the worktree directory owner (if needed, e.g., for VSCode agents)
 - Run environment-specific checks to verify the new worktree's integrity (git, go, npm, etc.)
 
@@ -24,11 +23,11 @@ This skill provides tools for creating and managing Git worktrees, handling both
 ## Usage
 
 ```bash
-python3 scripts/create_git_worktree.py [prompt words ...] [--branch BRANCH | --worktree WORKTREE_DIR] [--agent-user USER] [--no-copy-staged] [--copy-modified] [--copy-untracked] [--worktree-parent-dir DIR] [--verbose]
+python3 scripts/create_git_worktree.py [prompt words ...] [--branch BRANCH | --worktree WORKTREE_DIR] [--base-branch BASE_BRANCH] [--agent-user USER] [--no-copy-staged] [--copy-modified] [--copy-untracked] [--worktree-parent-dir DIR] [--verbose]
 ```
 
 ### Main Arguments
-- `prompt` (positional, optional): Task description (used to generate branch name, and perform verification checks e.g., "fix login bug in auth module").
+- `prompt` (positional, optional): Task description, used to generate the branch name (e.g., "fix login bug in auth module").
 ### Named Arguments (optional)
 - `--branch`: Branch name for new worktree (overrides prompt-based naming)
 - `--base-branch`: Base branch to create the new worktree from (local or remote). If not specified, worktree is created from current HEAD. Examples: `develop`, `origin/main`, `release-1.0`
