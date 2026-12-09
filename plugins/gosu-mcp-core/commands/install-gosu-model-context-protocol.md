@@ -1,5 +1,5 @@
 ---
-allowed-tools: Bash(gh auth:*), Bash(claude mcp:*), Bash(uname:*), Bash(test:*), Bash(mkdir:*), Bash(cp:*), Bash(chmod:*), Bash(ls:*), Bash(unzip:*), Bash(rm:*)
+allowed-tools: Bash(gh auth:*), Bash(claude mcp:*), Bash(uname:*), Bash(test:*), Bash(mkdir:*), Bash(cp:*), Bash(chmod:*), Bash(ls:*), Bash(unzip:*), Bash(rm:*), Bash(head:*), Bash(git lfs version), Bash(git lfs pull:*), Bash(git -C ~/.claude/plugins/marketplaces/gosu-code lfs pull:*), Bash(xattr:*), Bash(codesign:*)
 argument-hint: [--help|--update]
 description: Install and configure the Gosu MCP server
 model: claude-haiku-4-5
@@ -34,6 +34,13 @@ When $ARGUMENTS contains `--help`, `-h`, or `--usage`, print the usage instructi
   - Verify that the plugin directory exists: `test -d ~/.claude/plugins/marketplaces/gosu-code/plugins/gosu-mcp-core`
   - Verify that the bundled archive exists: `test -f ~/.claude/plugins/marketplaces/gosu-code/plugins/gosu-mcp-core/artifacts/gosu-mcp-server-native-binaries.zip`
   - If either path is missing, stop and explain that the gosu-mcp-core plugin installation is incomplete and should be reinstalled.
+  - Make sure the archive is the real zip, not a Git LFS pointer (Claude Code's marketplace clone does not download LFS files):
+    - Run `head -n 1 ~/.claude/plugins/marketplaces/gosu-code/plugins/gosu-mcp-core/artifacts/gosu-mcp-server-native-binaries.zip`
+    - If the output is `version https://git-lfs.github.com/spec/v1`, the file is an LFS pointer. Download the real file:
+      - Check that Git LFS is installed with `git lfs version`. If it is missing, stop and tell the user: "Git LFS is required. Install it (e.g. `brew install git-lfs` or `sudo apt install git-lfs`), run `git lfs install`, then re-run this command."
+      - Run `git -C ~/.claude/plugins/marketplaces/gosu-code lfs pull --include=plugins/gosu-mcp-core/artifacts/gosu-mcp-server-native-binaries.zip`
+      - If `git lfs pull` fails, display the exact error output and stop
+    - Verify the archive is a valid zip with `unzip -tq ~/.claude/plugins/marketplaces/gosu-code/plugins/gosu-mcp-core/artifacts/gosu-mcp-server-native-binaries.zip`. If it fails, display the error output and stop.
   - Detect the user platform:
     - Run `uname -s` and map `Darwin` -> `darwin`, `Linux` -> `linux`
     - Run `uname -m` and map `x86_64` or `amd64` -> `amd64`, `arm64` or `aarch64` -> `arm64`
@@ -57,13 +64,14 @@ When $ARGUMENTS contains `--help`, `-h`, or `--usage`, print the usage instructi
   **Phase 3: Configure Claude MCP**
   - Execute the MCP registration command: `claude mcp add gosu --scope user --env GITHUB_PERSONAL_ACCESS_TOKEN=$(gh auth token) -- ~/.gosu/gosu-mcp-server stdio`
   - Capture the command output and analyze the response
-  - If the output says "MCP server gosu already exists in local config", do not treat that as success yet
+  - If the output says "MCP server gosu already exists" (in local or user config), do not treat that as success yet
     - Remove the existing user-scoped entry with `claude mcp remove gosu --scope user`
     - Then run the same `claude mcp add gosu --scope user --env GITHUB_PERSONAL_ACCESS_TOKEN=$(gh auth token) -- ~/.gosu/gosu-mcp-server stdio` command again
     - If removal or the second add fails, display the full error output and stop
   - Treat only a successful add or re-add as success
   - After a successful add/update attempt, verify with `claude mcp list` to confirm `gosu` is listed among installed MCP servers
     - A healthy entry should reference `~/.gosu/gosu-mcp-server stdio` and show a connected status
+    - Run `claude mcp list` from the user's project folder, not from the plugin directory: in an untrusted folder it shows "Not checked (folder not trusted)" instead of the real status
     - If `gosu` is listed with a failed status, report the failure output and remind the user to confirm the binary at `~/.gosu/gosu-mcp-server` is executable
   - When a successful MCP connection is confirmed:
     - Display: "Gosu MCP server installed and configured successfully. Please /exit and start `claude` again for changes to take effect."
