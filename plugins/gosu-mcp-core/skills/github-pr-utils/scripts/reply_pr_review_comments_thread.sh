@@ -84,10 +84,9 @@ query($commentId: ID!) {
     ... on PullRequestReviewComment {
       url
       path
-      databaseId
+      fullDatabaseId
       line
       originalLine
-      position
       pullRequest {
         number
         url
@@ -294,7 +293,7 @@ fi
 comment_info_response=$(gh api graphql -f commentId="$COMMENT_NODE_ID" -f query="$COMMENT_INFO_QUERY")
 check_graphql_errors "$comment_info_response"
 
-comment_database_id=$(jq -r '.data.node.databaseId // empty' <<<"$comment_info_response")
+comment_database_id=$(jq -r '.data.node.fullDatabaseId // empty' <<<"$comment_info_response")
 if [ -z "$COMMENT_DB_ID" ] || [ "$COMMENT_DB_ID" = "null" ]; then
   COMMENT_DB_ID=$comment_database_id
 fi
@@ -307,9 +306,6 @@ comment_path=$(jq -r '.data.node.path // empty' <<<"$comment_info_response")
 comment_line=$(jq -r '.data.node.line // empty' <<<"$comment_info_response")
 if [ -z "$comment_line" ] || [ "$comment_line" = "null" ]; then
   comment_line=$(jq -r '.data.node.originalLine // empty' <<<"$comment_info_response")
-fi
-if [ -z "$comment_line" ] || [ "$comment_line" = "null" ]; then
-  comment_line=$(jq -r '.data.node.position // empty' <<<"$comment_info_response")
 fi
 comment_line_suffix=""
 if [ -n "$comment_line" ] && [ "$comment_line" != "null" ]; then

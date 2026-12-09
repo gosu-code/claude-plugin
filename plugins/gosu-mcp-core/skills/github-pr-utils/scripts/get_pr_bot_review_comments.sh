@@ -142,7 +142,7 @@ query($owner: String!, $name: String!, $number: Int!, $threadCursor: String) {
             }
             nodes {
               id
-              databaseId
+              fullDatabaseId
               url
               createdAt
               updatedAt
@@ -151,8 +151,10 @@ query($owner: String!, $name: String!, $number: Int!, $threadCursor: String) {
               minimizedReason
               outdated
               path
-              position
-              originalPosition
+              line
+              startLine
+              originalLine
+              originalStartLine
               diffHunk
               author {
                 __typename
@@ -196,7 +198,7 @@ query($owner: String!, $name: String!, $number: Int!, $threadCursor: String) {
             }
             nodes {
               id
-              databaseId
+              fullDatabaseId
               url
               createdAt
               updatedAt
@@ -205,8 +207,10 @@ query($owner: String!, $name: String!, $number: Int!, $threadCursor: String) {
               minimizedReason
               outdated
               path
-              position
-              originalPosition
+              line
+              startLine
+              originalLine
+              originalStartLine
               author {
                 __typename
                 login
@@ -235,7 +239,7 @@ query($threadId: ID!, $commentCursor: String) {
         }
         nodes {
           id
-          databaseId
+          fullDatabaseId
           url
           createdAt
           updatedAt
@@ -244,8 +248,10 @@ query($threadId: ID!, $commentCursor: String) {
           minimizedReason
           outdated
           path
-          position
-          originalPosition
+          line
+          startLine
+          originalLine
+          originalStartLine
           diffHunk
           author {
             __typename
@@ -273,7 +279,7 @@ query($threadId: ID!, $commentCursor: String) {
         }
         nodes {
           id
-          databaseId
+          fullDatabaseId
           url
           createdAt
           updatedAt
@@ -282,8 +288,10 @@ query($threadId: ID!, $commentCursor: String) {
           minimizedReason
           outdated
           path
-          position
-          originalPosition
+          line
+          startLine
+          originalLine
+          originalStartLine
           author {
             __typename
             login
@@ -363,11 +371,16 @@ append_comment() {
     done
   fi
 
+  # The query asks for fullDatabaseId (databaseId is deprecated in the GraphQL
+  # API). It is emitted as a numeric "databaseId" to keep the output format.
   if [ "$author_type" = "Bot" ] || [[ "$author_login" == *"[bot]" ]] || [ "$include_author" = "true" ]; then
     jq -n \
       --argjson thread "$thread_json" \
       --argjson comment "$comment_json" \
-      '$thread + {comment: $comment}' >>"$TMP_OUTPUT"
+      '$thread + {comment: ($comment | with_entries(
+        if .key == "fullDatabaseId"
+        then {key: "databaseId", value: (.value | if . == null then null else tonumber end)}
+        else . end))}' >>"$TMP_OUTPUT"
   fi
 }
 

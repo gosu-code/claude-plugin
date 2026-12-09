@@ -87,8 +87,10 @@ Returns a JSON array of review comments with the following structure:
       "minimizedReason": null,
       "outdated": false,
       "path": "src/file.go",
-      "position": 42,
-      "originalPosition": null,
+      "line": 42,
+      "startLine": null,
+      "originalLine": 42,
+      "originalStartLine": null,
       "diffHunk": "@@ -40,7 +40,7 @@ ...",
       "author": {
         "__typename": "Bot",
