@@ -6,7 +6,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "${CLAUDE_PLUGIN_ROOT}/hooks/block_dangerous_tool_usages.py",
+            "command": "\"${CLAUDE_PLUGIN_ROOT}\"/hooks/block_dangerous_tool_usages.py",
             "timeout": 10
           }
         ]
@@ -18,7 +18,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "${CLAUDE_PLUGIN_ROOT}/hooks/block_dangerous_tool_usages.py",
+            "command": "\"${CLAUDE_PLUGIN_ROOT}\"/hooks/block_dangerous_tool_usages.py",
             "timeout": 10
           }
         ]
@@ -29,8 +29,19 @@
         "hooks": [
           {
             "type": "command",
-            "command": "${CLAUDE_PLUGIN_ROOT}/skills/git-worktree/scripts/create_git_worktree.py --claude-hook",
-            "timeout": 30
+            "command": "\"${CLAUDE_PLUGIN_ROOT}\"/skills/git-worktree/scripts/create_git_worktree.py --claude-hook",
+            "timeout": 600
+          }
+        ]
+      }
+    ],
+    "WorktreeRemove": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"${CLAUDE_PLUGIN_ROOT}\"/skills/git-worktree/scripts/create_git_worktree.py --claude-hook",
+            "timeout": 120
           }
         ]
       }

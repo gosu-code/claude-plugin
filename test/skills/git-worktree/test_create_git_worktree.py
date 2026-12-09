@@ -45,7 +45,7 @@ script_path = Path(__file__).parent.parent.parent.parent / "plugins" / "gosu-mcp
 sys.path.insert(0, str(script_path))
 
 # Import the module under test
-from create_git_worktree import GitWorktreeCreator, _try_clonefile
+from create_git_worktree import GitWorktreeCreator, _parse_worktree_list, _try_clonefile
 
 
 class TestGitWorktreeCreator(unittest.TestCase):
@@ -1337,7 +1337,7 @@ class TestGitWorktreeCreator(unittest.TestCase):
 
 
 class TestClaudeHookMode(unittest.TestCase):
-    """Test suite for --claude-hook mode (WorktreeCreate hook)"""
+    """Test suite for --claude-hook mode (WorktreeCreate and WorktreeRemove hooks)"""
 
     def setUp(self):
         """Set up test fixtures"""
@@ -1454,6 +1454,290 @@ class TestClaudeHookMode(unittest.TestCase):
         worktree_path = Path(lines[0])
         self.assertTrue(worktree_path.is_absolute())
         self.assertTrue(worktree_path.exists())
+
+    # ----- helpers for the tests below -----
+
+    def _git(self, *git_args, cwd=None, check=True):
+        """Run git in the main workspace (or cwd) and return the result."""
+        return subprocess.run(['git', *git_args], cwd=cwd or self.main_workspace,
+                              capture_output=True, text=True, check=check)
+
+    def _init_repo(self, repo_dir):
+        """Create a git repo with one commit at repo_dir."""
+        repo_dir.mkdir(parents=True)
+        self._git('init', cwd=repo_dir)
+        self._git('config', 'user.email', 'test@example.com', cwd=repo_dir)
+        self._git('config', 'user.name', 'Test User', cwd=repo_dir)
+        self._git('checkout', '-b', 'main', cwd=repo_dir, check=False)
+        (repo_dir / "README.md").write_text("# Test Repo")
+        self._git('add', 'README.md', cwd=repo_dir)
+        self._git('commit', '-m', 'Initial commit', cwd=repo_dir)
+
+    def _create_worktree(self, name="test-feature", cwd=None):
+        """Create a worktree with the WorktreeCreate hook and return its path."""
+        stdout, stderr, rc = self._run_hook({
+            "session_id": "test-session",
+            "cwd": str(cwd or self.main_workspace),
+            "hook_event_name": "WorktreeCreate",
+            "name": name,
+        })
+        self.assertEqual(rc, 0, f"WorktreeCreate failed. stderr: {stderr}")
+        return Path(stdout)
+
+    def _remove_worktree(self, worktree_path, cwd=None):
+        """Run the WorktreeRemove hook. Returns (stdout, stderr, returncode)."""
+        return self._run_hook({
+            "session_id": "test-session",
+            "cwd": str(cwd or self.main_workspace),
+            "hook_event_name": "WorktreeRemove",
+            "worktree_path": str(worktree_path),
+        })
+
+    def _branches(self, cwd=None):
+        """Return the list of local branch names."""
+        result = self._git('branch', '--format=%(refname:short)', cwd=cwd)
+        return result.stdout.split()
+
+    def _worktree_branch(self, worktree_path):
+        """Return the branch checked out in a worktree."""
+        return self._git('symbolic-ref', '--short', 'HEAD', cwd=worktree_path).stdout.strip()
+
+    # ----- WorktreeCreate: repo root and path quoting -----
+
+    def test_run_as_claude_hook_cwd_in_subdirectory(self):
+        """cwd inside a repo subdirectory still creates the worktree beside the repo"""
+        sub_dir = self.main_workspace / "pkg" / "nested"
+        sub_dir.mkdir(parents=True)
+
+        worktree_path = self._create_worktree(cwd=sub_dir)
+
+        self.assertTrue(worktree_path.exists())
+        self.assertEqual(worktree_path.parent, self.main_workspace.resolve().parent)
+        # Nothing was created inside the repo
+        self.assertEqual(list(sub_dir.iterdir()), [])
+        self.assertEqual(self._git('status', '--porcelain').stdout.strip(), "")
+
+    def test_run_as_claude_hook_cwd_in_other_worktree(self):
+        """cwd inside another worktree creates the new worktree as a sibling"""
+        first = self._create_worktree(name="first")
+        second = self._create_worktree(name="second", cwd=first)
+
+        self.assertTrue(second.exists())
+        self.assertNotEqual(first, second)
+        self.assertEqual(second.parent, first.parent)
+
+    def test_run_as_claude_hook_path_with_spaces(self):
+        """Repo below a directory with spaces in its name works"""
+        repo_dir = Path(self.temp_dir) / "my projects" / "the repo"
+        self._init_repo(repo_dir)
+
+        worktree_path = self._create_worktree(cwd=repo_dir)
+
+        self.assertTrue(worktree_path.exists())
+        self.assertEqual(worktree_path.parent, repo_dir.resolve().parent)
+        self.assertTrue((worktree_path / "README.md").exists())
+
+        # A second worktree must not reuse the first path (list parsing keeps spaces)
+        second = self._create_worktree(name="second", cwd=repo_dir)
+        self.assertNotEqual(second, worktree_path)
+
+        _, stderr, rc = self._remove_worktree(worktree_path, cwd=repo_dir)
+        self.assertEqual(rc, 0, stderr)
+        self.assertFalse(worktree_path.exists())
+
+    def test_run_as_claude_hook_cwd_not_a_git_repo(self):
+        """cwd outside a git repo causes exit 1 and no stdout"""
+        plain_dir = Path(self.temp_dir) / "plain"
+        plain_dir.mkdir()
+        payload = {
+            "session_id": "test-session",
+            "cwd": str(plain_dir),
+            "hook_event_name": "WorktreeCreate",
+            "name": "test",
+        }
+        stdout, stderr, rc = self._run_hook(payload)
+        self.assertEqual(rc, 1)
+        self.assertEqual(stdout, "")
+        self.assertIn("not inside a git working tree", stderr)
+
+    # ----- WorktreeRemove -----
+
+    def test_worktree_remove_deletes_worktree_and_unused_branch(self):
+        """WorktreeRemove removes the directory and the unused agent branch"""
+        worktree_path = self._create_worktree()
+        branch = self._worktree_branch(worktree_path)
+        self.assertTrue(branch.startswith("agent/"))
+        # Uncommitted changes must not block the removal
+        (worktree_path / "scratch.txt").write_text("scratch")
+
+        stdout, stderr, rc = self._remove_worktree(worktree_path)
+
+        self.assertEqual(rc, 0, stderr)
+        self.assertEqual(stdout, "")
+        self.assertFalse(worktree_path.exists())
+        self.assertNotIn(branch, self._branches())
+        self.assertNotIn(str(worktree_path), self._git('worktree', 'list', '--porcelain').stdout)
+
+    def test_worktree_remove_keeps_branch_with_own_commits(self):
+        """A branch with commits that exist nowhere else is kept"""
+        worktree_path = self._create_worktree()
+        branch = self._worktree_branch(worktree_path)
+        (worktree_path / "work.txt").write_text("agent work")
+        self._git('add', 'work.txt', cwd=worktree_path)
+        self._git('commit', '-m', 'Agent work', cwd=worktree_path)
+
+        _, stderr, rc = self._remove_worktree(worktree_path)
+
+        self.assertEqual(rc, 0, stderr)
+        self.assertFalse(worktree_path.exists())
+        self.assertIn(branch, self._branches())
+        self.assertIn("Keeping branch", stderr)
+
+    def test_worktree_remove_deletes_branch_already_merged(self):
+        """A branch whose commits are on another branch is deleted"""
+        worktree_path = self._create_worktree()
+        branch = self._worktree_branch(worktree_path)
+        (worktree_path / "work.txt").write_text("agent work")
+        self._git('add', 'work.txt', cwd=worktree_path)
+        self._git('commit', '-m', 'Agent work', cwd=worktree_path)
+        self._git('merge', '--ff-only', branch)
+
+        _, stderr, rc = self._remove_worktree(worktree_path)
+
+        self.assertEqual(rc, 0, stderr)
+        self.assertNotIn(branch, self._branches())
+        self.assertTrue((self.main_workspace / "work.txt").exists())
+
+    def test_worktree_remove_keeps_non_agent_branch(self):
+        """Only agent/* branches are deleted"""
+        worktree_path = self._create_worktree()
+        agent_branch = self._worktree_branch(worktree_path)
+        self._git('checkout', '-b', 'feature/keep-me', cwd=worktree_path)
+
+        _, stderr, rc = self._remove_worktree(worktree_path)
+
+        self.assertEqual(rc, 0, stderr)
+        self.assertFalse(worktree_path.exists())
+        branches = self._branches()
+        self.assertIn('feature/keep-me', branches)
+        # The original agent branch is no longer checked out there, so it is left alone
+        self.assertIn(agent_branch, branches)
+
+    def test_worktree_remove_already_deleted_directory(self):
+        """A worktree directory that is already gone is pruned, exit 0"""
+        worktree_path = self._create_worktree()
+        branch = self._worktree_branch(worktree_path)
+        shutil.rmtree(worktree_path)
+
+        _, stderr, rc = self._remove_worktree(worktree_path)
+
+        self.assertEqual(rc, 0, stderr)
+        self.assertNotIn(branch, self._branches())
+        self.assertNotIn(str(worktree_path), self._git('worktree', 'list', '--porcelain').stdout)
+
+    def test_worktree_remove_repo_with_submodule(self):
+        """A worktree with an initialized submodule is removed"""
+        lib_repo = Path(self.temp_dir) / "lib_repo"
+        self._init_repo(lib_repo)
+        self._git('-c', 'protocol.file.allow=always', 'submodule', 'add', str(lib_repo), 'lib')
+        self._git('commit', '-m', 'Add submodule')
+
+        worktree_path = self._create_worktree()
+        branch = self._worktree_branch(worktree_path)
+        self._git('-c', 'protocol.file.allow=always', 'submodule', 'update', '--init', cwd=worktree_path)
+        self.assertTrue((worktree_path / "lib" / "README.md").exists())
+
+        _, stderr, rc = self._remove_worktree(worktree_path)
+
+        self.assertEqual(rc, 0, stderr)
+        self.assertFalse(worktree_path.exists())
+        self.assertNotIn(branch, self._branches())
+        self.assertNotIn(str(worktree_path), self._git('worktree', 'list', '--porcelain').stdout)
+        # The main workspace is untouched
+        self.assertTrue((self.main_workspace / "lib" / "README.md").exists())
+
+    def test_worktree_remove_falls_back_when_git_refuses(self):
+        """When `git worktree remove` fails, the registered worktree directory is deleted directly"""
+        worktree_path = self._create_worktree()
+        branch = self._worktree_branch(worktree_path)
+        # A damaged .git file makes `git worktree remove` fail its validation
+        (worktree_path / ".git").unlink()
+
+        _, stderr, rc = self._remove_worktree(worktree_path)
+
+        self.assertEqual(rc, 0, stderr)
+        self.assertIn("deleting the directory directly", stderr)
+        self.assertFalse(worktree_path.exists())
+        self.assertNotIn(branch, self._branches())
+        self.assertNotIn(str(worktree_path), self._git('worktree', 'list', '--porcelain').stdout)
+
+    def test_worktree_remove_missing_worktree_path(self):
+        """Missing worktree_path field causes exit 1"""
+        payload = {
+            "session_id": "test-session",
+            "cwd": str(self.main_workspace),
+            "hook_event_name": "WorktreeRemove",
+        }
+        stdout, stderr, rc = self._run_hook(payload)
+        self.assertEqual(rc, 1)
+        self.assertIn("worktree_path", stderr)
+
+    def test_worktree_remove_refuses_main_worktree(self):
+        """The main worktree is never removed"""
+        _, stderr, rc = self._remove_worktree(self.main_workspace)
+
+        self.assertEqual(rc, 1)
+        self.assertTrue((self.main_workspace / "README.md").exists())
+        self.assertIn("main worktree", stderr)
+
+    def test_worktree_remove_refuses_unregistered_directory(self):
+        """A directory that is not a registered worktree is never removed"""
+        plain_dir = Path(self.temp_dir) / "plain"
+        plain_dir.mkdir()
+        (plain_dir / "keep.txt").write_text("keep")
+        inside_repo = self.main_workspace / "docs"
+        inside_repo.mkdir()
+        (inside_repo / "keep.txt").write_text("keep")
+
+        for target in (plain_dir, inside_repo):
+            _, stderr, rc = self._remove_worktree(target)
+            self.assertEqual(rc, 1, f"{target} should be refused. stderr: {stderr}")
+            self.assertTrue((target / "keep.txt").exists())
+
+    def test_worktree_remove_refuses_locked_worktree(self):
+        """A locked worktree is not removed"""
+        worktree_path = self._create_worktree()
+        self._git('worktree', 'lock', str(worktree_path))
+        try:
+            _, stderr, rc = self._remove_worktree(worktree_path)
+            self.assertEqual(rc, 1)
+            self.assertTrue(worktree_path.exists())
+            self.assertIn("locked", stderr)
+        finally:
+            self._git('worktree', 'unlock', str(worktree_path), check=False)
+
+    def test_parse_worktree_list(self):
+        """Porcelain worktree list is parsed with paths, branches and lock state"""
+        output = (
+            "worktree /repos/my repo\n"
+            "HEAD 1111111111111111111111111111111111111111\n"
+            "branch refs/heads/main\n"
+            "\n"
+            "worktree /repos/worktree-agent-no1\n"
+            "HEAD 2222222222222222222222222222222222222222\n"
+            "branch refs/heads/agent/test-feature\n"
+            "locked reason with words\n"
+            "\n"
+            "worktree /repos/worktree-agent-no2\n"
+            "HEAD 3333333333333333333333333333333333333333\n"
+            "detached\n"
+        )
+        self.assertEqual(_parse_worktree_list(output), [
+            {'path': '/repos/my repo', 'branch': 'main', 'locked': False},
+            {'path': '/repos/worktree-agent-no1', 'branch': 'agent/test-feature', 'locked': True},
+            {'path': '/repos/worktree-agent-no2', 'branch': None, 'locked': False},
+        ])
+        self.assertEqual(_parse_worktree_list(""), [])
 
     def test_cwd_override_in_init(self):
         """cwd_override sets main_workspace correctly"""

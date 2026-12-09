@@ -31,6 +31,7 @@ import ctypes
 import json
 import os
 import pwd
+import shlex
 import subprocess
 import sys
 import shutil
@@ -78,6 +79,31 @@ def _try_clonefile(src, dst):
     logger.debug(f"clonefile({src} -> {dst}) failed: {os.strerror(err)}")
     return False
 
+
+def _parse_worktree_list(porcelain_output):
+    """Parse ``git worktree list --porcelain`` output.
+
+    Returns a list of dicts ``{'path': str, 'branch': str or None,
+    'locked': bool}`` in git's order (the main worktree is always first).
+    ``branch`` is the short branch name, or None for a detached HEAD. Unlike
+    the default output, the porcelain format is safe for paths that contain
+    spaces.
+    """
+    entries = []
+    for line in porcelain_output.splitlines():
+        if line.startswith('worktree '):
+            entries.append({'path': line[len('worktree '):], 'branch': None, 'locked': False})
+        elif not entries:
+            continue
+        elif line.startswith('branch '):
+            ref = line[len('branch '):]
+            prefix = 'refs/heads/'
+            entries[-1]['branch'] = ref[len(prefix):] if ref.startswith(prefix) else ref
+        elif line == 'locked' or line.startswith('locked '):
+            entries[-1]['locked'] = True
+    return entries
+
+
 class GitWorktreeCreator:
     def __init__(self, args):
         self.args = args
@@ -116,13 +142,13 @@ class GitWorktreeCreator:
     def make_branch_unique(self, branch_name):
         """Make branch name unique by adding suffix if needed."""
         # Check if branch exists
-        result = self.run_command(f"git branch --list {branch_name}", check=False)
+        result = self.run_command(f"git branch --list {shlex.quote(branch_name)}", check=False)
         if result.returncode == 0 and branch_name in result.stdout:
             # Branch exists, add suffix
             counter = 1
             while True:
                 new_name = f"{branch_name}-{counter}"
-                result = self.run_command(f"git branch --list {new_name}", check=False)
+                result = self.run_command(f"git branch --list {shlex.quote(new_name)}", check=False)
                 if result.returncode == 0 and new_name not in result.stdout:
                     return new_name
                 counter += 1
@@ -146,19 +172,19 @@ class GitWorktreeCreator:
         logger.info(f"Resolving base branch: {base_branch_arg} -> {base_branch}")
 
         # Check if branch exists locally
-        result = self.run_command(f"git branch --list {base_branch}", cwd=self.main_workspace, check=False)
+        result = self.run_command(f"git branch --list {shlex.quote(base_branch)}", cwd=self.main_workspace, check=False)
         if result.returncode == 0 and base_branch in result.stdout:
             logger.info(f"Base branch '{base_branch}' found locally")
             return base_branch
 
         # Check if branch exists on remote
-        result = self.run_command(f"git branch -r --list origin/{base_branch}", cwd=self.main_workspace, check=False)
+        result = self.run_command(f"git branch -r --list {shlex.quote('origin/' + base_branch)}", cwd=self.main_workspace, check=False)
         if result.returncode == 0 and f"origin/{base_branch}" in result.stdout:
             logger.info(f"Base branch 'origin/{base_branch}' found on remote, fetching...")
 
             # Fetch the branch from remote
             try:
-                self.run_command(f"git fetch origin {base_branch}", cwd=self.main_workspace)
+                self.run_command(f"git fetch origin {shlex.quote(base_branch)}", cwd=self.main_workspace)
                 logger.info(f"Successfully fetched branch '{base_branch}' from remote")
                 return f"origin/{base_branch}"
             except subprocess.CalledProcessError as e:
@@ -189,14 +215,11 @@ class GitWorktreeCreator:
             current_num = 1
         
         # Check existing worktrees
-        result = self.run_command("git worktree list", check=False)
+        # --porcelain keeps paths that contain spaces intact
+        result = self.run_command("git worktree list --porcelain", check=False)
         existing_paths = []
         if result.returncode == 0:
-            for line in result.stdout.strip().split('\n'):
-                if line.strip():
-                    # Extract path from worktree list output
-                    path_part = line.split()[0]
-                    existing_paths.append(path_part)
+            existing_paths = [entry['path'] for entry in _parse_worktree_list(result.stdout)]
         
         # Find unique path
         while True:
@@ -240,10 +263,14 @@ class GitWorktreeCreator:
                 logger.info(f"Using base branch: {base_ref}")
 
             # Create the worktree
+            # Quote every value: paths and branch names may contain spaces
+            # or shell metacharacters.
+            cmd = (
+                f"git worktree add -b {shlex.quote(self.branch_name)} "
+                f"{shlex.quote(str(self.worktree_dir))}"
+            )
             if base_ref:
-                cmd = f"git worktree add -b {self.branch_name} {self.worktree_dir} {base_ref}"
-            else:
-                cmd = f"git worktree add -b {self.branch_name} {self.worktree_dir}"
+                cmd += f" {shlex.quote(base_ref)}"
             self.run_command(cmd, cwd=self.main_workspace)
 
             # Verify creation
@@ -610,7 +637,7 @@ class GitWorktreeCreator:
             return
 
         try:
-            cmd = f"chown -R {agent_user}: {self.worktree_dir}"
+            cmd = f"chown -R {shlex.quote(agent_user + ':')} {shlex.quote(str(self.worktree_dir))}"
             self.run_command(cmd)
             logger.info(f"Changed ownership to {agent_user}")
         except Exception as e:
@@ -801,26 +828,43 @@ class GitWorktreeCreator:
             logger.error(f"Failed to create worktree: {e}")
             sys.exit(1)
 
-def run_as_claude_hook():
-    """Run as a Claude Code WorktreeCreate hook.
+# Branches created by this script for agents. Only these are ever deleted by
+# the WorktreeRemove hook.
+AGENT_BRANCH_PREFIX = 'agent/'
 
-    Reads JSON payload from stdin, creates a worktree, and prints the
-    absolute worktree path to stdout on success. Exits with code 1 on failure.
+
+def _git(git_args, cwd=None):
+    """Run git with an argument list (no shell). Never raises on non-zero exit."""
+    return subprocess.run(['git', *git_args], cwd=cwd, capture_output=True, text=True, check=False)
+
+
+def _git_repo_root(path):
+    """Return the root of the git working tree that contains ``path``, or None."""
+    if not path or not os.path.isdir(path):
+        return None
+    result = _git(['rev-parse', '--show-toplevel'], cwd=path)
+    root = result.stdout.strip()
+    return root if result.returncode == 0 and root else None
+
+
+def _claude_hook_worktree_create(payload):
+    """Handle the WorktreeCreate hook event.
+
+    Creates a worktree next to the repository that contains the payload
+    ``cwd`` and prints its absolute path to stdout (the only stdout output,
+    as Claude Code reads the worktree path from it).
     """
-    try:
-        payload = json.load(sys.stdin)
-    except (json.JSONDecodeError, ValueError) as e:
-        logger.error(f"Failed to parse JSON from stdin: {e}")
-        sys.exit(1)
-
-    hook_event = payload.get('hook_event_name', '')
-    if hook_event != 'WorktreeCreate':
-        logger.error(f"Unexpected hook event: {hook_event}, expected WorktreeCreate")
-        sys.exit(1)
-
     cwd = payload.get('cwd')
     if not cwd:
         logger.error("Missing 'cwd' field in hook payload")
+        sys.exit(1)
+
+    # 'cwd' follows Claude: it can be a subdirectory of the repo (after `cd`)
+    # or another worktree. Always work from the root of the working tree so
+    # the new worktree is created beside the repo, never inside it.
+    repo_root = _git_repo_root(cwd)
+    if not repo_root:
+        logger.error(f"'cwd' is not inside a git working tree: {cwd}")
         sys.exit(1)
 
     # Map the optional 'name' field to prompt words for branch name generation
@@ -836,19 +880,168 @@ def run_as_claude_hook():
         copy_staged=True,
         copy_modified=False,
         copy_untracked=False,
-        worktree_parent_dir=str(Path(cwd).parent),
+        worktree_parent_dir=str(Path(repo_root).parent),
         verbose=False,
-        cwd_override=cwd,
+        cwd_override=repo_root,
     )
 
     # Required: copy_staged_files/copy_non_staged_modified_files/copy_untracked_files
     # call run_command() without cwd, so they rely on the process working directory.
-    os.chdir(cwd)
+    os.chdir(repo_root)
+
+    creator = GitWorktreeCreator(args)
+    creator.run()
+    print(str(creator.worktree_dir.resolve()), flush=True)
+
+
+def _delete_unused_agent_branch(branch, repo_dir):
+    """Delete ``branch`` when it is an agent branch without work of its own.
+
+    The branch is kept when it is not an ``agent/*`` branch, or when it has
+    commits that no other branch, remote branch or tag contains. Failures are
+    logged and never raised: the worktree itself is already removed.
+    """
+    if not branch:
+        return
+    if not branch.startswith(AGENT_BRANCH_PREFIX):
+        logger.info(f"Keeping branch '{branch}': not an '{AGENT_BRANCH_PREFIX}*' branch")
+        return
+    if re.search(r'[*?\[\\]', branch):
+        logger.info(f"Keeping branch '{branch}': name contains glob characters")
+        return
+
+    ref = f'refs/heads/{branch}'
+    if _git(['show-ref', '--verify', '--quiet', ref], cwd=repo_dir).returncode != 0:
+        return
+
+    # Count commits that only this branch contains.
+    result = _git(
+        ['rev-list', '--count', ref, '--not',
+         f'--exclude={branch}', '--branches', '--remotes', '--tags'],
+        cwd=repo_dir,
+    )
+    if result.returncode != 0:
+        logger.warning(f"Keeping branch '{branch}': cannot check its commits: {result.stderr.strip()}")
+        return
+    unique_commits = result.stdout.strip()
+    if unique_commits != '0':
+        logger.info(f"Keeping branch '{branch}': it has {unique_commits} commit(s) not on any other branch")
+        return
+
+    result = _git(['branch', '-D', branch], cwd=repo_dir)
+    if result.returncode == 0:
+        logger.info(f"Deleted unused branch '{branch}'")
+    else:
+        logger.warning(f"Failed to delete branch '{branch}': {result.stderr.strip()}")
+
+
+def _claude_hook_worktree_remove(payload):
+    """Handle the WorktreeRemove hook event.
+
+    Removes the worktree at the payload ``worktree_path`` and deletes its
+    ``agent/*`` branch when that branch has no commits of its own. Claude Code
+    does not clean up worktrees or branches made by a WorktreeCreate hook, so
+    this hook has to. Exits 1 when the directory could not be removed.
+
+    Only a linked worktree registered in the repository is ever removed; the
+    main worktree, locked worktrees and unrelated directories are refused.
+    """
+    worktree_path = payload.get('worktree_path')
+    if not worktree_path:
+        logger.error("Missing 'worktree_path' field in hook payload")
+        sys.exit(1)
+
+    target = os.path.realpath(worktree_path)
+    target_exists = os.path.lexists(worktree_path)
+
+    # Run git from the worktree itself, or from Claude's cwd when the
+    # directory is already gone.
+    context = next((p for p in (worktree_path, payload.get('cwd')) if _git_repo_root(p)), None)
+    if context is None:
+        if not target_exists:
+            logger.info(f"Worktree already removed: {worktree_path}")
+            return
+        logger.error(f"Not a git worktree, refusing to remove: {worktree_path}")
+        sys.exit(1)
+
+    listing = _git(['worktree', 'list', '--porcelain'], cwd=context)
+    entries = _parse_worktree_list(listing.stdout) if listing.returncode == 0 else []
+    if not entries:
+        logger.error(f"Failed to list git worktrees: {listing.stderr.strip()}")
+        sys.exit(1)
+
+    main_worktree = entries[0]['path']
+    entry = next((e for e in entries if os.path.realpath(e['path']) == target), None)
+    if entry is None:
+        if not target_exists:
+            logger.info(f"Worktree already removed: {worktree_path}")
+            return
+        logger.error(f"Not a registered git worktree, refusing to remove: {worktree_path}")
+        sys.exit(1)
+    if entry is entries[0]:
+        logger.error(f"Refusing to remove the main worktree: {worktree_path}")
+        sys.exit(1)
+    if entry['locked']:
+        logger.error(f"Worktree is locked, refusing to remove: {worktree_path}")
+        sys.exit(1)
+
+    worktree_dir = entry['path']
+    if os.path.lexists(worktree_dir):
+        result = _git(['worktree', 'remove', '--force', worktree_dir], cwd=main_worktree)
+        if os.path.lexists(worktree_dir):
+            # git can still refuse (e.g. a damaged .git file in the worktree).
+            # The directory is a registered linked worktree, so delete it
+            # directly (symlinks inside are unlinked, not followed).
+            logger.warning(
+                f"git worktree remove failed ({result.stderr.strip()}); deleting the directory directly"
+            )
+            shutil.rmtree(worktree_dir, ignore_errors=True)
+        if os.path.lexists(worktree_dir):
+            logger.error(f"Failed to remove worktree directory: {worktree_dir}")
+            sys.exit(1)
+
+    # Drop the stale worktree record so the branch is no longer checked out
+    _git(['worktree', 'prune'], cwd=main_worktree)
+    logger.info(f"Removed worktree: {worktree_dir}")
+
+    _delete_unused_agent_branch(entry['branch'], main_worktree)
+
+
+_CLAUDE_HOOK_HANDLERS = {
+    'WorktreeCreate': _claude_hook_worktree_create,
+    'WorktreeRemove': _claude_hook_worktree_remove,
+}
+
+
+def run_as_claude_hook():
+    """Run as a Claude Code WorktreeCreate or WorktreeRemove hook.
+
+    Reads the JSON payload from stdin and dispatches on ``hook_event_name``:
+
+    - WorktreeCreate: creates a worktree and prints its absolute path to
+      stdout on success.
+    - WorktreeRemove: removes the worktree and its unused ``agent/*`` branch.
+
+    Exits with code 1 on failure. Logs go to stderr.
+    """
+    try:
+        payload = json.load(sys.stdin)
+    except (json.JSONDecodeError, ValueError) as e:
+        logger.error(f"Failed to parse JSON from stdin: {e}")
+        sys.exit(1)
+    if not isinstance(payload, dict):
+        logger.error("Hook payload must be a JSON object")
+        sys.exit(1)
+
+    hook_event = payload.get('hook_event_name', '')
+    handler = _CLAUDE_HOOK_HANDLERS.get(hook_event)
+    if handler is None:
+        expected = ' or '.join(_CLAUDE_HOOK_HANDLERS)
+        logger.error(f"Unexpected hook event: {hook_event}, expected {expected}")
+        sys.exit(1)
 
     try:
-        creator = GitWorktreeCreator(args)
-        creator.run()
-        print(str(creator.worktree_dir.resolve()))
+        handler(payload)
     except SystemExit:
         raise
     except Exception as e:
@@ -877,7 +1070,7 @@ def main():
         help='Parent directory in which to place the worktree (default: parent of current directory)')
     parser.add_argument('--verbose', '-v', action='store_true', help='Enable verbose logging')
     parser.add_argument('--claude-hook', action='store_true',
-                        help='Run as Claude Code WorktreeCreate hook (reads JSON from stdin; all other arguments are ignored)')
+                        help='Run as Claude Code WorktreeCreate/WorktreeRemove hook (reads JSON from stdin; all other arguments are ignored)')
     args = parser.parse_args()
     if args.claude_hook:
         run_as_claude_hook()

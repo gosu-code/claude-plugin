@@ -206,6 +206,27 @@ A safety hook that runs before Read, Edit, MultiEdit, Write, and Bash tool execu
 
 **Protected branches:** Force push (`--force`, `-f`, `--force-with-lease`) and branch deletion are blocked only on important branches: `main`, `master`, `trunk`, `dev`, `develop`, `development`, `staging`, `stage`, `uat`, `prod`, `production`, `release`, `stable`, and any `release/*` or `releases/*` branch. Other branches (e.g. feature branches) can be force-pushed and deleted. A force push that does not name a branch is checked against the current branch.
 
+#### git-worktree (WorktreeCreate / WorktreeRemove)
+
+Makes Claude Code use the `git-worktree` skill script whenever it needs a worktree (`claude --worktree`, or a subagent with `isolation: worktree`).
+
+**Triggered by:** WorktreeCreate and WorktreeRemove events
+**Command:** `skills/git-worktree/scripts/create_git_worktree.py --claude-hook`
+
+**On WorktreeCreate:**
+- Creates `worktree-agent-noN` next to the repository root (also when Claude's current directory is a subdirectory or another worktree)
+- Creates a new `agent/<name>` branch from the current HEAD
+- Copies staged files and known git-ignored files (`node_modules`, `.env`, `.venv`, ...) into the worktree
+
+**On WorktreeRemove:**
+- Removes the worktree directory, including uncommitted changes in it
+- Deletes the worktree's `agent/*` branch only when it has no commits of its own. A branch with commits that no other branch, remote branch or tag contains is kept
+- Never removes the main worktree, a locked worktree, or a directory that is not a registered worktree
+
+**Notes:**
+- This hook replaces Claude Code's default worktree logic, so `.worktreeinclude` is not used
+- Claude Code does not run plugin WorktreeCreate hooks when `--worktree` is combined with `--tmux`
+
 ## Usage Examples
 
 ### Example 1: Complete Code Review Workflow

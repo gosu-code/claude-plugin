@@ -60,6 +60,20 @@ python3 scripts/create_git_worktree.py "apply patch" --worktree /workspaces/work
 
 ```
 
+### Claude Code Hook Mode
+
+The plugin registers this script as the `WorktreeCreate` and `WorktreeRemove` hook (see `hooks/hooks.json`). You do not need to call this mode yourself.
+
+```bash
+python3 scripts/create_git_worktree.py --claude-hook < hook_payload.json
+```
+
+- `--claude-hook`: Read the hook JSON payload from stdin. All other arguments are ignored.
+- `WorktreeCreate`: creates the worktree next to the repository root of the payload `cwd` and prints the absolute worktree path as the only stdout line. Logs go to stderr.
+- `WorktreeRemove`: removes the worktree at the payload `worktree_path` (uncommitted changes included). Its `agent/*` branch is deleted only when it has no commits of its own; otherwise the branch is kept.
+- The main worktree, locked worktrees and directories that are not registered worktrees are never removed.
+- Exit code is 1 on any failure.
+
 ### Troubleshooting
 
 - If failed to create git worktree, try to invoke the script again with different arguments based on the error message you see.
