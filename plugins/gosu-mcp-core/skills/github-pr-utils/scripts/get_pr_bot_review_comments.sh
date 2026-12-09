@@ -112,6 +112,11 @@ OWNER=$1
 NAME=$2
 NUMBER=$3
 
+if ! [[ "$NUMBER" =~ ^[0-9]+$ ]]; then
+  echo "error: pr_number must be a number: $NUMBER" >&2
+  exit 1
+fi
+
 THREAD_QUERY_WITH_DIFF=$(cat <<'GRAPHQL'
 query($owner: String!, $name: String!, $number: Int!, $threadCursor: String) {
   repository(owner: $owner, name: $name) {
@@ -368,9 +373,11 @@ append_comment() {
 
 thread_cursor=""
 while :; do
-  thread_cmd=(gh api graphql -F owner="$OWNER" -F name="$NAME" -F number="$NUMBER")
+  # -f sends a raw string. -F converts values such as "123" or "true" to a
+  # number/boolean, which breaks String variables. Only "number" is an Int.
+  thread_cmd=(gh api graphql -f owner="$OWNER" -f name="$NAME" -F number="$NUMBER")
   if [ -n "$thread_cursor" ]; then
-    thread_cmd+=(-F threadCursor="$thread_cursor")
+    thread_cmd+=(-f threadCursor="$thread_cursor")
   fi
   thread_cmd+=(-f query="$THREAD_QUERY")
 
@@ -389,7 +396,7 @@ while :; do
     comments_cursor=$(jq -r '.comments.pageInfo.endCursor' <<<"$thread")
 
     while [ "$comments_has_next" = "true" ] && [ "$comments_cursor" != "null" ] && [ -n "$comments_cursor" ]; do
-      comment_response=$(gh api graphql -F threadId="$thread_id" -F commentCursor="$comments_cursor" -f query="$COMMENT_QUERY")
+      comment_response=$(gh api graphql -f threadId="$thread_id" -f commentCursor="$comments_cursor" -f query="$COMMENT_QUERY")
       check_graphql_errors "$comment_response"
 
       while IFS= read -r comment; do

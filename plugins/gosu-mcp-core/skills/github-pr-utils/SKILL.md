@@ -264,7 +264,7 @@ scripts/list_merged_pr.sh [OPTIONS]
 
 **Filtering Options:**
 
-- `-a, --authors USERS` - Comma-separated list of GitHub usernames to filter by
+- `-a, --authors USERS` - Comma-separated list of GitHub usernames to filter by. Lists PRs from any of the listed authors. Use the `app/` prefix for bot accounts, e.g. `app/dependabot`
 - `-f, --from DATE` - Start date for PR merge filter (YYYY-MM-DD format)
 - `-t, --to DATE` - End date for PR merge filter (YYYY-MM-DD format)
 - `-d, --days DAYS` - Number of days to look back (alternative to --from), default: 7
@@ -338,14 +338,14 @@ scripts/list_merged_pr.sh --save
 scripts/list_merged_pr.sh --save /path/to/output --days 30
 ```
 
-**Process with jq:**
+**Process the output (PR lines start with `#`):**
 
 ```bash
 # Count merged PRs
-scripts/list_merged_pr.sh --days 30 | wc -l
+scripts/list_merged_pr.sh --days 30 | grep -c '^#'
 
 # Extract just PR numbers
-scripts/list_merged_pr.sh | cut -f1 | sed 's/#//'
+scripts/list_merged_pr.sh | grep '^#' | cut -f1 | sed 's/#//'
 ```
 
 #### Common Use Cases
