@@ -263,7 +263,6 @@ The voice_input_prompt_enhancer hook is configured in `hooks.json`:
 ### Works Well With
 
 - **gosu-mcp-core**: Enhanced prompts work seamlessly with specialized agents
-- **codex-mcp**: Voice input can trigger appropriate Codex delegation
 - Other Claude Code plugins that process user prompts
 
 ### No Conflicts

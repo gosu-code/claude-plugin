@@ -4,12 +4,11 @@ Core plugin providing essential development workflow tools and integrations with
 
 ## Overview
 
-The gosu-mcp-core plugin extends Claude Code with specialized AI agents, powerful task management tools, GitHub PR utilities, and git worktree management capabilities. It provides a comprehensive set of development workflow automation tools designed to enhance productivity and code quality.
+The gosu-mcp-core plugin extends Claude Code with specialized AI agents, GitHub PR utilities, and git worktree management capabilities. It provides a comprehensive set of development workflow automation tools designed to enhance productivity and code quality.
 
 ## Features
 
-- **6 Specialized AI Agents** for code review, specification management, testing, and problem-solving
-- **Task List Management** with hierarchical markdown checklists and progress tracking
+- **3 Specialized AI Agents** for code review, test and lint execution, and dynamic prompt-driven tasks
 - **GitHub PR Utilities** for automated review comment handling
 - **Git Worktree Tools** for isolated development environments
 - **Safety Hooks** to prevent dangerous operations
@@ -62,37 +61,9 @@ Review my TypeScript service class in src/services/user.service.ts for best prac
 - When reviewing test files
 - To ensure code follows best practices and idioms
 
-#### gosu-spec-reviewer
-
-Reviews Markdown specification files (*.spec.md) for completeness, accuracy, and alignment with project requirements.
-
-**Usage:**
-```
-Review the user-authentication.spec.md file for completeness
-```
-
-**When to use:**
-- After creating or updating specification documents
-- To validate spec structure and quality
-- Before starting implementation
-
-#### gosu-spec-verifier
-
-Verifies that source code implementations match their corresponding specification files and cleans up fully implemented spec details.
-
-**Usage:**
-```
-Verify that auth.go matches the auth.spec.md specification
-```
-
-**When to use:**
-- After completing feature implementation
-- To clean up spec files by removing implemented details
-- To verify implementation compliance with specifications
-
 #### gosu-test-runner
 
-Executes test scripts, test suites, integration tests, and e2e tests, then analyzes failed test cases.
+Executes test scripts, test suites, integration tests, e2e tests and lint checks, then analyzes failed test cases and lint errors.
 
 **Usage:**
 ```
@@ -101,22 +72,8 @@ Run the tests in test/integration and check if anything broke
 
 **When to use:**
 - After code changes to verify functionality
-- When debugging failing tests
+- When debugging failing tests or lint errors
 - To get comprehensive test execution reports
-
-#### dual-persona-brainstormer
-
-Provides comprehensive problem-solving combining analytical rigor with creative innovation for strategic planning, product development, and complex challenges.
-
-**Usage:**
-```
-Help me brainstorm solutions for the scalability challenges in our backend
-```
-
-**When to use:**
-- Strategic planning and architecture decisions
-- Complex problem-solving requiring multiple perspectives
-- Product development and feature design
 
 #### dynamic
 
@@ -134,52 +91,6 @@ Use dynamic subagent with prompt ID "code-reviewer" to review the pkg/otel modul
 ### Skills
 
 Reusable capabilities that extend Claude Code's functionality:
-
-#### task-list-md
-
-Parse and manage hierarchical task lists in markdown files with progress tracking and metadata support.
-
-**Features:**
-- Hierarchical task structure with dot notation (1, 1.1, 1.2.1)
-- Five status types: pending, in-progress, done, review, deferred
-- Dependencies and requirements tracking
-- Progress statistics and history
-- Task filtering and search
-- JSON export capabilities
-
-**Common Commands:**
-```bash
-# List all tasks
-python3 scripts/task_list_md.py list-tasks tasks.md
-
-# Add a new task
-python3 scripts/task_list_md.py add-task tasks.md 1.1 "Implement feature" \
-  --dependencies 1 --requirements "API design complete"
-
-# Update task status
-python3 scripts/task_list_md.py set-status tasks.md 1.1 in-progress
-
-# Get next actionable task
-python3 scripts/task_list_md.py get-next-task tasks.md
-
-# Check dependencies
-python3 scripts/task_list_md.py check-dependencies tasks.md
-
-# Show progress
-python3 scripts/task_list_md.py show-progress tasks.md
-
-# Filter tasks
-python3 scripts/task_list_md.py filter-tasks tasks.md --status pending
-
-# Search tasks
-python3 scripts/task_list_md.py search-tasks tasks.md authentication
-
-# List ready tasks
-python3 scripts/task_list_md.py ready-tasks tasks.md
-
-# Export to JSON
-python3 scripts/task_list_md.py export tasks.md --output tasks.json
-```
 
 #### github-pr-utils
 
@@ -293,13 +204,6 @@ A safety hook that runs before Read, Edit, MultiEdit, Write, and Bash tool execu
 **Triggered by:** PreToolUse event
 **Purpose:** Protect against accidental file operations or command executions that could cause data loss or security issues
 
-#### task-list-md progress checker
-
-Validates task progress conditions when Claude Code stops, ensuring completion targets are met.
-
-**Triggered by:** Stop event
-**Purpose:** Track and enforce task completion goals set via `track-progress` commands
-
 ## Usage Examples
 
 ### Example 1: Complete Code Review Workflow
@@ -317,43 +221,7 @@ Validates task progress conditions when Claude Code stops, ensuring completion t
    [gosu-test-runner agent executes tests and reports results]
 ```
 
-### Example 2: Spec-Driven Development
-
-```
-1. "Create a specification for the authentication module"
-   [Claude creates auth.spec.md]
-
-2. "Review the spec for completeness"
-   [gosu-spec-reviewer agent reviews the specification]
-
-3. [Implement the authentication module based on spec]
-
-4. "Verify that auth.go matches auth.spec.md"
-   [gosu-spec-verifier agent checks implementation compliance]
-```
-
-### Example 3: Task-Based Project Management
-
-```bash
-# Set up project tasks
-python3 scripts/task_list_md.py add-task project.md 1 "Setup authentication"
-python3 scripts/task_list_md.py add-task project.md 1.1 "Design auth flow"
-python3 scripts/task_list_md.py add-task project.md 1.2 "Implement JWT tokens" \
-  --dependencies 1.1
-
-# Start working
-python3 scripts/task_list_md.py get-next-task project.md
-python3 scripts/task_list_md.py set-status project.md 1.1 in-progress
-
-# Track progress
-python3 scripts/task_list_md.py show-progress project.md
-
-# Set completion goals
-python3 scripts/task_list_md.py track-progress add project.md 1 1.1 1.2 \
-  --valid-for 2h --complete-more 3
-```
-
-### Example 4: GitHub PR Review Automation
+### Example 2: GitHub PR Review Automation
 
 ```bash
 # Get all unresolved bot feedback
@@ -370,7 +238,7 @@ cat bot_comments.json | jq -r '.[].comment.databaseId' | while read id; do
 done
 ```
 
-### Example 5: Isolated Feature Development
+### Example 3: Isolated Feature Development
 
 ```bash
 # Create isolated environment for new feature
@@ -423,18 +291,8 @@ codesign --force --deep --sign - ~/.gosu/gosu-mcp-server
 
 **Solutions:**
 1. Make scripts executable: `chmod +x scripts/*.py scripts/*.sh`
-2. Use explicit Python interpreter: `python3 scripts/task_list_md.py`
+2. Use explicit Python interpreter: `python3 scripts/create_git_worktree.py`
 3. Check file ownership and permissions
-
-### Task List File Issues
-
-**Problem:** Task list operations fail or produce errors
-
-**Solutions:**
-1. Verify markdown file exists and is readable
-2. Check `.tasks.local.json` permissions (should be writable)
-3. Validate task ID format (use dot notation: 1, 1.1, 1.2.1)
-4. Ensure dependencies reference existing task IDs
 
 ### GitHub PR Utils Authentication
 

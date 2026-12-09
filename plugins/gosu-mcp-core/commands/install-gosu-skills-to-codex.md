@@ -14,9 +14,9 @@ When $ARGUMENTS contains `--help`, `-h`, or `--usage`, print the usage instructi
 
 - This command accepts an optional skill name argument to install a specific skill
 - If no argument is provided, all available skills will be installed
-- Valid skill names: `task-list-md`, `git-worktree`, `github-pr-utils`
+- Valid skill names: `git-worktree`, `github-pr-utils`
 - Extract the skill name from $ARGUMENTS if provided (first non-flag argument)
-- If an invalid skill name is provided, display error: "Unknown skill: <name>. Available skills: task-list-md, git-worktree, github-pr-utils"
+- If an invalid skill name is provided, display error: "Unknown skill: <name>. Available skills: git-worktree, github-pr-utils"
 
 2. **COMMAND Execution Process**:
   **Phase 1: Verify Plugin Directory**
@@ -37,7 +37,6 @@ When $ARGUMENTS contains `--help`, `-h`, or `--usage`, print the usage instructi
 
 - List all skill directories: `find ~/.claude/plugins/marketplaces/gosu-code/plugins/gosu-mcp-core/skills -maxdepth 1 -type d | tail -n +2`
 - Expected skills to be found:
-  - `task-list-md` - Task list management in markdown files
   - `git-worktree` - Git worktree management utility
   - `github-pr-utils` - GitHub pull request utilities
 - If no skills are found, display message: "No skills found in plugin directory" and stop execution
@@ -68,7 +67,7 @@ When $ARGUMENTS contains `--help`, `-h`, or `--usage`, print the usage instructi
   - If installing all: "Successfully installed X gosu-mcp-core skills to ~/.codex/skills/"
   - If installing specific skill: "Successfully installed skill '<skill-name>' to ~/.codex/skills/"
   - List of installed skill names
-  - Usage hint: "You can invoke skills with $skill-name (e.g., $task-list-md) in Codex CLI"
+  - Usage hint: "You can invoke skills with $skill-name (e.g., $git-worktree) in Codex CLI"
 - If any installation fails, display error message with the specific skill that failed
 
   **Phase 6: Post-Installation Information**
@@ -92,9 +91,8 @@ When $ARGUMENTS contains `--help`, `-h`, or `--usage`, print the usage instructi
 
 4. **Interactions With Other Claude Slash Commands**:
 
-- This command is complementary to `/install-skill-scripts-to-usr-local-bin`
+- No interactions with other slash commands
 - Skills installed by this command make their capabilities available to Codex CLI
-- Scripts within skills can be separately installed to PATH using the other command
 
 5. **Interactions With Claude Subagents**:
 

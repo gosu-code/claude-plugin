@@ -4,12 +4,11 @@ Gosu Claude Code Plugins & Marketplace - A collection of plugins that extend Cla
 
 ## Features Overview
 
-- **Specialized AI Agents**: Code reviewers, spec reviewers, test runners, and brainstorming agents
-- **Task Management**: Advanced markdown-based task tracking with hierarchical structure and progress monitoring
+- **Specialized AI Agents**: Code reviewer, test runner, and dynamic agents
 - **GitHub PR Utilities**: Automated PR review comment management and bot feedback processing
 - **Git Worktree Management**: Streamlined worktree creation and configuration for isolated development
 - **Voice Coding**: Enhanced voice input processing for natural coding sessions
-- **MCP Integration**: Direct integration with Model Context Protocol servers including Codex CLI
+- **MCP Integration**: Direct integration with the Gosu MCP server
 
 ## Quick Start
 
@@ -29,10 +28,9 @@ Install the `gosu-mcp-core` plugin:
 /plugin install gosu-mcp-core@gosu-code
 ```
 
-Optional plugins:
+Optional plugin:
 
 ```
-/plugin install codex-mcp@gosu-code
 /plugin install voice-coding@gosu-code
 ```
 
@@ -61,26 +59,12 @@ curl -fsSL https://raw.githubusercontent.com/gosu-code/claude-plugin/main/plugin
 Core plugin providing essential development workflow tools and integrations with the Gosu MCP server.
 
 **Components:**
-- 6 Specialized Agents (code review, spec review, spec verification, test running, brainstorming, dynamic)
-- 3 Skills (task-list-md, github-pr-utils, git-worktree)
-- 1 Command (MCP server installation)
+- 3 Specialized Agents (code review, test running, dynamic)
+- 2 Skills (github-pr-utils, git-worktree)
+- 2 Commands (MCP server installation, install skills to Codex CLI)
 - 1 Hook (dangerous tool usage blocker)
 
 [View detailed documentation →](plugins/gosu-mcp-core/README.md)
-
-### codex-mcp
-
-Integrates Codex CLI as a companion AI agent via MCP, enabling delegation of complex workflows and MCP tool invocations.
-
-**Components:**
-- 1 Skill (codex-mcp for agent delegation)
-- MCP server configuration for Codex integration
-
-**Prerequisites:**
-- `codex` CLI installed (`npm install -g @openai/codex`)
-- OpenAI account authentication (`codex login`)
-
-[View detailed documentation →](plugins/codex-mcp/README.md)
 
 ### voice-coding
 
@@ -92,37 +76,6 @@ Enhances voice coding sessions with intelligent prompt processing for natural sp
 [View detailed documentation →](plugins/voice-coding/README.md)
 
 ## Usage Examples
-
-### Using Task List Management
-**Use script as CLI manual tool**
-You can use the `task_list_md.py` script manually to manage tasks in markdown files by create a symbolic link to the script as follows:
-```bash
-sudo ln -s ~/.claude/plugins/marketplaces/gosu-code/plugins/gosu-mcp-core/skills/task-list-md/scripts/task_list_md.py /usr/local/bin/task_list_md.py
-```
-Now you can invoke the script from anywhere with `task_list_md.py` command. For example, To track your development tasks with hierarchical markdown checklists:
-
-```bash
-# List all tasks
-task_list_md.py list-tasks tasks.md
-
-# Add a new task
-task_list_md.py add-task tasks.md 1.1 "Implement user authentication"
-
-# Update task status
-task_list_md.py set-status tasks.md 1.1 in-progress
-
-# Get next actionable task
-task_list_md.py get-next-task tasks.md
-```
-**Use skill within Claude Code**
-You can also use the `task-list-md` skill within Claude Code to manage your tasks directly from the chat interface.For example:
-
-```
-Use skill to:
-- add a new task "Implement user authentication" in tasks.md which depends on task 1.1
-- add a new subtask "Design login page" under task 3 in tasks.md
-- list all tasks in tasks.md
-```
 
 ### Running Code Reviews
 
@@ -178,18 +131,6 @@ If specialized agents don't activate:
 1. Restart Claude Code after plugin installation
 2. Verify the MCP server is connected: `claude mcp list`
 3. Check for "gosu: ... - ✓ Connected" status
-
-### Task List CLI Issues
-
-**Script not found or not able to run**
-- Find the script `task_list_md.py` under `~/.claude/plugins/` directory (the plugin may be installed under a different path/name based on your setup)
-- Ensure the script has execute permissions: `chmod +x path/to/task_list_md.py`
-- Create a symbolic link to the script in a directory included in your system PATH
-- Ensure Python 3.x is installed
-
-**Task file not found errors**
-- Verify the markdown file path exists
-- Check `.tasks.local.json` is writable
 
 ## License
 
