@@ -178,6 +178,21 @@ if [ ! -f "$HOOK_SCRIPT_PATH" ]; then
     exit 1
 fi
 
+# Temporary git repositories used by the force push tests. The hook looks at the
+# current branch when a force push does not name a branch.
+make_git_repo() {
+    local branch="$1"
+    local repo_dir
+    repo_dir=$(mktemp -d)
+    git init -q "$repo_dir"
+    git -C "$repo_dir" symbolic-ref HEAD "refs/heads/$branch"
+    echo "$repo_dir"
+}
+
+MAIN_BRANCH_REPO=$(make_git_repo "main")
+FEATURE_BRANCH_REPO=$(make_git_repo "feature/login")
+trap 'rm -rf "$MAIN_BRANCH_REPO" "$FEATURE_BRANCH_REPO"' EXIT
+
 ###############################################################################
 echo "--- Dangerous rm Command Tests (Should DENY) ---"
 ###############################################################################
@@ -353,11 +368,40 @@ test_hook_decision \
     "Dangerous git command"
 
 test_hook_decision \
-    "git push -f" \
+    "git push -f on protected current branch" \
     "Bash" \
     '{"command": "git push -f"}' \
     "deny" \
-    "Dangerous git command"
+    "protected branch 'main'" \
+    "no" \
+    "$MAIN_BRANCH_REPO"
+
+test_hook_decision \
+    "git push --force-with-lease on protected current branch" \
+    "Bash" \
+    '{"command": "git push --force-with-lease"}' \
+    "deny" \
+    "protected branch 'main'" \
+    "no" \
+    "$MAIN_BRANCH_REPO"
+
+test_hook_decision \
+    "git push --force to protected branch from feature branch" \
+    "Bash" \
+    '{"command": "git push --force origin HEAD:develop"}' \
+    "deny" \
+    "protected branch 'develop'" \
+    "no" \
+    "$FEATURE_BRANCH_REPO"
+
+test_hook_decision \
+    "git push --force --all" \
+    "Bash" \
+    '{"command": "git push --force --all"}' \
+    "deny" \
+    "Dangerous git command" \
+    "no" \
+    "$FEATURE_BRANCH_REPO"
 
 test_hook_decision \
     "git push --force-with-lease on protected branch" \
@@ -367,18 +411,25 @@ test_hook_decision \
     "Dangerous git command"
 
 test_hook_decision \
-    "git branch -D" \
+    "git branch -D protected branch" \
     "Bash" \
-    '{"command": "git branch -D feature-branch"}' \
+    '{"command": "git branch -D main"}' \
     "deny" \
-    "Dangerous git command"
+    "Deleting protected branch 'main'"
 
 test_hook_decision \
-    "git branch -d" \
+    "git branch -d protected branch" \
     "Bash" \
-    '{"command": "git branch -d old-branch"}' \
+    '{"command": "git branch -d develop"}' \
     "deny" \
-    "Dangerous git command"
+    "Deleting protected branch 'develop'"
+
+test_hook_decision \
+    "git push --delete protected branch" \
+    "Bash" \
+    '{"command": "git push origin --delete production"}' \
+    "deny" \
+    "Deleting protected branch 'production'"
 
 test_hook_decision \
     "git tag -d" \
@@ -574,6 +625,56 @@ test_hook_decision \
     "git push --force-with-lease on non-protected branch" \
     "Bash" \
     '{"command": "git push origin feature-branch --force-with-lease"}' \
+    "allow" \
+    "" \
+    "yes"
+
+test_hook_decision \
+    "git push --force to non-protected branch" \
+    "Bash" \
+    '{"command": "git push --force origin feature-branch"}' \
+    "allow" \
+    "" \
+    "yes"
+
+test_hook_decision \
+    "git push -f on non-protected current branch" \
+    "Bash" \
+    '{"command": "git push -f"}' \
+    "allow" \
+    "" \
+    "yes" \
+    "$FEATURE_BRANCH_REPO"
+
+test_hook_decision \
+    "git push --force from protected branch to non-protected branch" \
+    "Bash" \
+    '{"command": "git push --force origin feature-branch"}' \
+    "allow" \
+    "" \
+    "yes" \
+    "$MAIN_BRANCH_REPO"
+
+test_hook_decision \
+    "git branch -D non-protected branch" \
+    "Bash" \
+    '{"command": "git branch -D feature-branch"}' \
+    "allow" \
+    "" \
+    "yes"
+
+test_hook_decision \
+    "git branch -d non-protected branch" \
+    "Bash" \
+    '{"command": "git branch -d old-branch"}' \
+    "allow" \
+    "" \
+    "yes"
+
+test_hook_decision \
+    "git push --delete non-protected branch" \
+    "Bash" \
+    '{"command": "git push origin --delete feature-branch"}' \
     "allow" \
     "" \
     "yes"

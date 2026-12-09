@@ -201,8 +201,10 @@ Installs and configures the Gosu MCP server using bundled native binaries and Gi
 
 A safety hook that runs before Read, Edit, MultiEdit, Write, and Bash tool executions to prevent dangerous operations.
 
-**Triggered by:** PreToolUse event
+**Triggered by:** PreToolUse and PermissionRequest events
 **Purpose:** Protect against accidental file operations or command executions that could cause data loss or security issues
+
+**Protected branches:** Force push (`--force`, `-f`, `--force-with-lease`) and branch deletion are blocked only on important branches: `main`, `master`, `trunk`, `dev`, `develop`, `development`, `staging`, `stage`, `uat`, `prod`, `production`, `release`, `stable`, and any `release/*` or `releases/*` branch. Other branches (e.g. feature branches) can be force-pushed and deleted. A force push that does not name a branch is checked against the current branch.
 
 ## Usage Examples
 

@@ -32,7 +32,11 @@ Security Categories:
    - Uses context-aware pattern matching to reduce false positives
 
 2. Dangerous git commands:
-   - Blocks destructive operations: reset --hard, clean -f/-fd/-fx, force push
+   - Blocks destructive operations: reset --hard, clean -f/-fd/-fx
+   - Blocks force push (--force, -f, --force-with-lease) and branch deletion
+     (git branch -d/-D, git push --delete) only on protected branches such as
+     main, master, dev, develop, staging, production (see PROTECTED_BRANCHES)
+   - Allows force push and deletion of non-protected branches (e.g. feature branches)
    - Prevents accidental data loss from repository operations
    - Allows safe git operations like status, add, commit, pull
 
@@ -136,6 +140,7 @@ import os
 import sys
 import re
 import shlex
+import subprocess
 
 def classify_path(path: str) -> str:
     stripped = path.strip()
@@ -299,70 +304,325 @@ def is_dangerous_rm_command(command) -> int:
     # No broad denials triggered; command is considered safe.
     return 0
 
-def is_dangerous_git_command(command):
+# Branches considered important. Force push and branch deletion are blocked only
+# for these branches; other branches are free to be force-pushed or deleted.
+PROTECTED_BRANCHES = frozenset({
+    'main', 'master', 'trunk',
+    'dev', 'develop', 'development',
+    'staging', 'stage', 'uat',
+    'prod', 'production',
+    'release', 'stable',
+})
+# Any branch under these prefixes is protected as well (e.g. release/1.2).
+PROTECTED_BRANCH_PREFIXES = ('release/', 'releases/')
+
+GIT_DENY_REASON = "Dangerous git command detected and prevented."
+
+_SHELL_CONTROL_CHARS = frozenset('();<>|&')
+# Commands that run another command passed to them as a quoted string.
+_SHELL_WRAPPERS = frozenset({
+    'bash', 'sh', 'zsh', 'dash', 'ksh', 'fish', 'eval', 'su', 'sudo', 'env',
+    'ssh', 'xargs', 'timeout', 'watch', 'script', 'nohup', 'time',
+})
+_GIT_GLOBAL_OPTS_WITH_VALUE = frozenset({
+    '-C', '-c', '--git-dir', '--work-tree', '--namespace', '--exec-path',
+    '--super-prefix', '--config-env',
+})
+_PUSH_OPTS_WITH_VALUE = frozenset({'-o', '--push-option', '--repo', '--receive-pack', '--exec'})
+_MAX_NESTED_COMMAND_DEPTH = 3
+
+def is_protected_branch(name) -> bool:
+    """Return True when ``name`` (branch name or ref) is an important branch."""
+    ref = name.strip().lower()
+    for prefix in ('refs/heads/', 'heads/'):
+        if ref.startswith(prefix):
+            ref = ref[len(prefix):]
+            break
+    if not ref:
+        return False
+    return ref in PROTECTED_BRANCHES or ref.startswith(PROTECTED_BRANCH_PREFIXES)
+
+def _split_shell_segments(command):
+    """Split a shell command line into simple commands (lists of words)."""
+    text = command.replace('\n', ' ; ')
+    try:
+        lexer = shlex.shlex(text, posix=True, punctuation_chars=True)
+        lexer.whitespace_split = True
+        # Keep '#' as a normal character so a comment cannot hide arguments.
+        lexer.commenters = ''
+        tokens = list(lexer)
+    except ValueError:
+        # Fallback to simple splitting if the command cannot be parsed safely.
+        tokens = text.split()
+
+    segments = []
+    current = []
+    for token in tokens:
+        if token and all(char in _SHELL_CONTROL_CHARS for char in token):
+            if current:
+                segments.append(current)
+                current = []
+        else:
+            current.append(token)
+    if current:
+        segments.append(current)
+    return segments
+
+def _resolve_dir(base, target):
+    expanded = os.path.expandvars(os.path.expanduser(target))
+    if os.path.isabs(expanded):
+        return os.path.normpath(expanded)
+    return os.path.normpath(os.path.join(base, expanded))
+
+def _iter_git_invocations(command, cwd, depth=0):
     """
-    Detect dangerous git commands that could cause data loss or repository corruption.
+    Yield ``(subcommand, args, cwd)`` for every git invocation in ``command``.
+
+    ``cwd`` follows ``cd <dir>`` steps and ``git -C <dir>`` so the repository the
+    git command runs in can be inspected.
+    """
+    for segment in _split_shell_segments(command):
+        start = 0
+        while start < len(segment) and re.match(r'^[A-Za-z_][A-Za-z0-9_]*=', segment[start]):
+            start += 1  # skip leading VAR=value assignments
+        words = segment[start:]
+        if not words:
+            continue
+
+        head = os.path.basename(words[0])
+        if head in ('cd', 'pushd'):
+            target = next((word for word in words[1:] if not word.startswith('-')), None)
+            if target:
+                cwd = _resolve_dir(cwd, target)
+            continue
+
+        if head in _SHELL_WRAPPERS and depth < _MAX_NESTED_COMMAND_DEPTH:
+            for word in words[1:]:
+                if 'git' in word and any(char.isspace() for char in word):
+                    for invocation in _iter_git_invocations(word, cwd, depth + 1):
+                        yield invocation
+
+        git_index = next((i for i, word in enumerate(words) if os.path.basename(word) == 'git'), None)
+        if git_index is None:
+            continue
+
+        git_cwd = cwd
+        idx = git_index + 1
+        while idx < len(words):
+            word = words[idx]
+            if word == '-C' and idx + 1 < len(words):
+                git_cwd = _resolve_dir(git_cwd, words[idx + 1])
+                idx += 2
+            elif word in _GIT_GLOBAL_OPTS_WITH_VALUE:
+                idx += 2
+            elif word.startswith('-'):
+                idx += 1
+            else:
+                break
+        if idx < len(words):
+            yield words[idx], words[idx + 1:], git_cwd
+
+def _run_git(cwd, *args):
+    try:
+        result = subprocess.run(
+            ['git'] + list(args), cwd=cwd, capture_output=True, text=True, timeout=3
+        )
+    except Exception:
+        return None
+    if result.returncode != 0:
+        return None
+    return result.stdout.strip() or None
+
+def _current_branch_names(cwd):
+    """
+    Return the branch names a plain ``git push`` would update from ``cwd``:
+    the checked-out branch and, when configured, its push target.
+    Returns None when the current branch cannot be determined.
+    """
+    branch = _run_git(cwd, 'symbolic-ref', '--quiet', '--short', 'HEAD')
+    if not branch:
+        return None
+    names = [branch]
+    push_target = _run_git(cwd, 'rev-parse', '--abbrev-ref', '--symbolic-full-name', '@{push}')
+    if push_target and '/' in push_target:
+        names.append(push_target.split('/', 1)[1])  # drop the remote name
+    return names
+
+def _refspec_destination(refspec):
+    spec = refspec.lstrip('+')
+    return spec.rsplit(':', 1)[-1] if ':' in spec else spec
+
+def _check_git_push(args, cwd):
+    """Return a deny detail when a push force-updates or deletes a protected branch."""
+    force = False
+    force_with_lease = False
+    delete = False
+    all_refs = False
+    lease_refs = []
+    positionals = []
+
+    idx = 0
+    while idx < len(args):
+        arg = args[idx]
+        if arg == '--':
+            positionals.extend(args[idx + 1:])
+            break
+        if arg.startswith('--'):
+            name, _, value = arg.partition('=')
+            if name == '--force':
+                force = True
+            elif name == '--force-with-lease':
+                force_with_lease = True
+                if value:
+                    lease_refs.append(value.split(':', 1)[0])
+            elif name == '--delete':
+                delete = True
+            elif name in ('--all', '--mirror', '--branches'):
+                all_refs = True
+            elif name in _PUSH_OPTS_WITH_VALUE and not value:
+                idx += 1  # skip the option value
+        elif arg.startswith('-') and len(arg) > 1:
+            flags = arg[1:]
+            if flags[0] == 'o':
+                if len(flags) == 1:
+                    idx += 1  # skip the push option value
+            else:
+                if 'f' in flags:
+                    force = True
+                if 'd' in flags:
+                    delete = True
+        else:
+            positionals.append(arg)
+        idx += 1
+
+    # The first positional is normally the remote name. It is checked as well so
+    # that an unusual argument order can never hide a protected branch.
+    refspecs = positionals[1:]
+
+    # Remote branch deletion: `git push --delete <branch>` or `git push <remote> :<branch>`
+    deleted = list(positionals) if delete else []
+    for spec in positionals:
+        stripped = spec.lstrip('+')
+        if stripped.startswith(':') and len(stripped) > 1:
+            deleted.append(stripped[1:])
+    for name in deleted:
+        if is_protected_branch(name):
+            return f"Deleting protected branch '{name}' is not allowed. Only non-protected branches can be deleted."
+
+    if not (force or force_with_lease):
+        return None
+
+    if all_refs:
+        return "Force push with --all/--mirror/--branches is not allowed because it can overwrite protected branches."
+
+    for target in [_refspec_destination(spec) for spec in positionals] + lease_refs:
+        if is_protected_branch(target):
+            return (f"Force push to protected branch '{target}' is not allowed. "
+                    "Force push is only allowed on non-protected branches.")
+
+    # Without an explicit branch (or with HEAD) git pushes the current branch.
+    pushes_current = not refspecs or any(
+        _refspec_destination(spec).lower() in ('head', '@') for spec in refspecs
+    )
+    if pushes_current:
+        names = _current_branch_names(cwd)
+        if names is None:
+            if force:
+                return ("Force push without an explicit branch is not allowed because the current branch "
+                        "could not be determined. Name the target branch explicitly.")
+            return None
+        for name in names:
+            if is_protected_branch(name):
+                return (f"Force push to protected branch '{name}' (current branch) is not allowed. "
+                        "Force push is only allowed on non-protected branches.")
+
+    return None
+
+def _check_git_branch_delete(args):
+    """Return a deny detail when `git branch -d/-D/--delete` targets a protected branch."""
+    deleting = False
+    remotes = False
+    names = []
+    for idx, arg in enumerate(args):
+        if arg == '--':
+            names.extend(args[idx + 1:])
+            break
+        if arg.startswith('--'):
+            if arg == '--delete':
+                deleting = True
+            elif arg == '--remotes':
+                remotes = True
+        elif arg.startswith('-') and len(arg) > 1:
+            flags = arg[1:]
+            if 'd' in flags or 'D' in flags:
+                deleting = True
+            if 'r' in flags:
+                remotes = True
+        else:
+            names.append(arg)
+
+    if not deleting:
+        return None
+
+    for name in names:
+        candidates = [name]
+        if remotes and '/' in name:
+            candidates.append(name.split('/', 1)[1])  # origin/main -> main
+        if any(is_protected_branch(candidate) for candidate in candidates):
+            return f"Deleting protected branch '{name}' is not allowed. Only non-protected branches can be deleted."
+    return None
+
+def get_dangerous_git_reason(command, cwd=None):
+    """
+    Explain why a git command is dangerous, or return None when it is safe.
 
     Security rationale:
     - git reset --hard: Discards all uncommitted changes permanently
     - git clean -f/-fx/-fX: Removes untracked/ignored files permanently
-    - git push --force: Rewrites remote history, can lose others' work
+    - git push --force / --force-with-lease: Rewrites remote history, can lose others' work.
+      Blocked only when the target is a protected branch (see PROTECTED_BRANCHES)
+    - git branch -d/-D, git push --delete: Blocked only for protected branches
     - git reflog expire: Removes recovery points for deleted commits
 
     Examples of blocked commands:
         - git reset --hard   # Discards uncommitted changes
         - git clean -f       # Removes untracked files
         - git clean -fd      # Removes untracked files and directories
-        - git push --force   # Force pushes to remote
+        - git push --force origin main            # Force push to a protected branch
+        - git push --force                        # When the current branch is protected
         - git push origin main --force-with-lease # Blocked on protected branches
+        - git branch -D develop                   # Deletes a protected branch
+        - git push origin --delete production     # Deletes a protected remote branch
 
     Examples of allowed commands:
         - git status         # Safe read-only operation
         - git add .          # Stages changes
         - git commit -m ...  # Creates commit
         - git clean -n       # Dry-run (safe preview)
-        - git push origin feature --force-with-lease # Allowed on non-protected branches
+        - git push --force origin feature         # Force push to a non-protected branch
+        - git push --force                        # When the current branch is not protected
+        - git push origin feature --force-with-lease
+        - git branch -D feature                   # Deletes a non-protected branch
 
     Args:
-        command (str): The git command to analyze
+        command (str): The bash command to analyze
+        cwd (str, optional): Directory the command runs in, used to find the current
+            branch when a force push does not name one. Defaults to the process cwd.
 
     Returns:
-        bool: True if the command is dangerous and should be blocked, False otherwise
+        str | None: The deny reason if the command is dangerous, None otherwise
     """
-    normalized = ' '.join(command.lower().split())
-    
-    # Handle git push logic explicitly to allow --force-with-lease on non-protected branches
-    if re.search(r'\bgit\b', normalized) and re.search(r'\bpush\b', normalized):
-        tokens = normalized.split()
-        for i, token in enumerate(tokens):
-            if token == 'push':
-                push_args = []
-                for arg in tokens[i+1:]:
-                    if arg in ('&&', ';', '|', '||'):
-                        break
-                    push_args.append(arg)
-                
-                has_force = False
-                has_force_with_lease = False
-                for arg in push_args:
-                    if arg == '--force' or arg == '-f':
-                        has_force = True
-                    elif arg.startswith('--force-with-lease'):
-                        has_force_with_lease = True
-                        
-                if has_force:
-                    return True
-                    
-                if has_force_with_lease:
-                    protected_branches = {'main', 'develop', 'master', 'production'}
-                    for arg in push_args:
-                        if arg in protected_branches:
-                            return True
-                        if ':' in arg:
-                            parts = arg.split(':')
-                            if len(parts) > 1 and parts[-1] in protected_branches:
-                                return True
+    base_dir = cwd or os.getcwd()
+    for subcommand, git_args, git_cwd in _iter_git_invocations(command, base_dir):
+        detail = None
+        if subcommand == 'push':
+            detail = _check_git_push(git_args, git_cwd)
+        elif subcommand == 'branch':
+            detail = _check_git_branch_delete(git_args)
+        if detail:
+            return f"{GIT_DENY_REASON} {detail}"
 
+    normalized = ' '.join(command.lower().split())
     patterns = [
         r'git\s+reset\s+--hard',  # git reset --hard
         # git clean patterns - all variants with -f are destructive:
@@ -374,8 +634,6 @@ def is_dangerous_git_command(command):
         r'git\s+clean\s+-[a-z]*d[a-z]*f',  # git clean with d before f: -df, -dxf, -dfx, -xdf, etc.
         r'git\s+clean\s+-f[a-z]*(?:\s|$)',  # git clean -f/-fx/-fX: destructive even without -d
         r'git\s+reflog\s+expire\s+--expire=now\s+--all',  # git reflog expire --expire=now --all
-        r'git\s+branch\s+-d\s+.*',  # git branch -d <branch>
-        r'git\s+branch\s+-D\s+.*',  # git branch -D <branch>
         r'git\s+tag\s+-d\s+.*',  # git tag -d <tag>
         r'git\s+remote\s+remove\s+.*',  # git remote remove <name>
         r'git\s+filter-branch',  # git filter-branch
@@ -384,8 +642,18 @@ def is_dangerous_git_command(command):
     ]
     for pattern in patterns:
         if re.search(pattern, normalized):
-            return True
-    return False
+            return GIT_DENY_REASON
+    return None
+
+def is_dangerous_git_command(command, cwd=None):
+    """
+    Detect dangerous git commands that could cause data loss or repository corruption.
+    See ``get_dangerous_git_reason`` for the rules.
+
+    Returns:
+        bool: True if the command is dangerous and should be blocked, False otherwise
+    """
+    return get_dangerous_git_reason(command, cwd) is not None
 
 def is_env_file_access(tool_name, tool_input):
     """
@@ -651,11 +919,12 @@ def main():
                 return
 
             # Block dangerous git commands with comprehensive pattern matching
-            if is_dangerous_git_command(command):
+            git_deny_reason = get_dangerous_git_reason(command, input_data.get('cwd'))
+            if git_deny_reason:
                 output_unified_decision(
                     hook_event,
                     "deny",
-                    reason="Dangerous git command detected and prevented.",
+                    reason=git_deny_reason,
                     interrupt=True
                 )
                 return

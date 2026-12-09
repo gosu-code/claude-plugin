@@ -25,7 +25,9 @@ Tests the refined path patterns to ensure no false positives.
 import sys
 import os
 import json
+import shutil
 import subprocess
+import tempfile
 from pathlib import Path
 from io import StringIO
 
@@ -33,7 +35,12 @@ from io import StringIO
 hooks_script_dir = Path(__file__).parent.parent.parent.parent / 'plugins' / 'gosu-mcp-core' / 'hooks' 
 sys.path.insert(0, str(hooks_script_dir))
 
-from block_dangerous_tool_usages import is_dangerous_rm_command, is_dangerous_git_command
+from block_dangerous_tool_usages import (
+    is_dangerous_rm_command,
+    is_dangerous_git_command,
+    get_dangerous_git_reason,
+    is_protected_branch,
+)
 
 def test_dangerous_rm_patterns():
     """Test that truly dangerous rm commands are detected."""
@@ -115,8 +122,8 @@ def test_dangerous_git_patterns():
         "git clean -f",  # Removes all untracked files
         "git clean -fx",  # Removes all untracked files including ignored
         "git clean -fX",  # Removes only ignored files
-        "git push --force",
-        "git push -f",
+        "git push --force origin main",
+        "git push -f origin master",
         "git push origin main --force-with-lease",
         "git push --force-with-lease origin master",
         "git push origin develop --force-with-lease",
@@ -143,7 +150,10 @@ def test_safe_git_patterns():
         "git diff",
         "git clean -n",  # Dry-run, not dangerous
         "git push origin feature --force-with-lease",
-        "git push --force-with-lease",
+        "git push origin main",
+        "git branch -a",
+        "git branch --sort=-committerdate",
+        "git branch -m old-name new-name",
     ]
 
     print("\nTesting safe git commands that SHOULD NOT be blocked:")
@@ -152,6 +162,163 @@ def test_safe_git_patterns():
         status = "✓ ALLOWED" if not result else "✗ BLOCKED (FALSE POSITIVE)"
         print(f"  {status}: {cmd}")
         assert not result, f"Expected '{cmd}' to NOT be detected as dangerous (false positive)"
+
+def test_protected_branch_names():
+    """Test which branch names count as protected (important) branches."""
+    protected = [
+        "main", "master", "trunk", "dev", "develop", "development", "staging",
+        "stage", "uat", "prod", "production", "release", "stable",
+        "release/1.2", "releases/2026-01", "refs/heads/main", "MAIN", "Develop",
+    ]
+    not_protected = [
+        "feature", "feature/main", "fix-dev", "maintenance", "developer-docs",
+        "hotfix/login", "my-release", "v1.0", "",
+    ]
+
+    print("\nTesting protected branch names:")
+    for name in protected:
+        assert is_protected_branch(name), f"Expected branch '{name}' to be protected"
+        print(f"  ✓ PROTECTED: {name}")
+    for name in not_protected:
+        assert not is_protected_branch(name), f"Expected branch '{name}' to NOT be protected"
+        print(f"  ✓ NOT PROTECTED: {name!r}")
+
+def _make_git_repo(branch):
+    """Create an empty git repository whose current branch is ``branch``."""
+    path = tempfile.mkdtemp(prefix='hook-test-repo-')
+    subprocess.run(['git', 'init', '-q', path], check=True, capture_output=True)
+    subprocess.run(
+        ['git', '-C', path, 'symbolic-ref', 'HEAD', f'refs/heads/{branch}'],
+        check=True, capture_output=True
+    )
+    return path
+
+def _assert_git_commands(label, commands, cwd, expect_blocked):
+    print(f"\n{label}:")
+    for cmd in commands:
+        result = is_dangerous_git_command(cmd, cwd)
+        if expect_blocked:
+            status = "✓ BLOCKED" if result else "✗ ALLOWED (SHOULD BLOCK)"
+        else:
+            status = "✓ ALLOWED" if not result else "✗ BLOCKED (FALSE POSITIVE)"
+        print(f"  {status}: {cmd}")
+        if expect_blocked:
+            assert result, f"Expected '{cmd}' to be detected as dangerous (cwd: {cwd})"
+        else:
+            assert not result, f"Expected '{cmd}' to NOT be detected as dangerous (cwd: {cwd})"
+
+def test_force_push_and_branch_delete_protection():
+    """Force push and branch deletion are blocked only for protected branches."""
+    feature_repo = _make_git_repo('feature/login')
+    main_repo = _make_git_repo('main')
+    no_repo = tempfile.mkdtemp(prefix='hook-test-norepo-')
+
+    try:
+        # Blocked no matter which branch is checked out: the target is protected.
+        always_blocked = [
+            "git push --force origin main",
+            "git push -f origin master",
+            "git push --force origin dev",
+            "git push --force origin HEAD:develop",
+            "git push -f origin feature:production",
+            "git push --force origin refs/heads/main",
+            "git push -f origin +staging",
+            "git push -fu origin main",
+            "git push --force --all",
+            "git push --mirror --force",
+            "git push origin release/1.2 --force-with-lease",
+            "git push --force-with-lease=main origin",
+            "git -c user.name=bot push --force origin main",
+            'bash -c "git push --force origin main"',
+            "git fetch && git push --force origin main",
+            f"git -C {main_repo} push --force",
+            f"cd {main_repo} && git push -f",
+            "git branch -D main",
+            "git branch -d develop",
+            "git branch --delete production",
+            "git branch -D feature-x dev",
+            "git branch -dr origin/main",
+            "git push origin --delete main",
+            "git push -d origin staging",
+            "git push origin :production",
+        ]
+        _assert_git_commands(
+            "Testing force push / deletion of protected branches that SHOULD be blocked",
+            always_blocked, feature_repo, expect_blocked=True
+        )
+
+        # Allowed when the current branch is a non-protected branch.
+        allowed_on_feature = [
+            "git push --force",
+            "git push -f",
+            "git push -f origin",
+            "git push --force origin HEAD",
+            "git push --force-with-lease",
+            "git push --force origin feature-x",
+            "git push -fu origin feature/login",
+            "git push origin +feature-x",
+            "git push --force origin main:feature-x",
+            "git push --force --tags",
+            "git branch -D feature-x",
+            "git branch -d old/topic",
+            "git branch --delete -r origin/feature-x",
+            "git push origin --delete feature-x",
+            "git push origin :feature-x",
+            'git commit -m "fix git push --force origin main handling"',
+        ]
+        _assert_git_commands(
+            "Testing force push / deletion of non-protected branches that SHOULD NOT be blocked",
+            allowed_on_feature, feature_repo, expect_blocked=False
+        )
+
+        # On a protected branch, a force push without an explicit branch is blocked.
+        blocked_on_main = [
+            "git push --force",
+            "git push -f",
+            "git push -f origin",
+            "git push --force origin HEAD",
+            "git push --force-with-lease",
+        ]
+        _assert_git_commands(
+            "Testing force push of the current protected branch that SHOULD be blocked",
+            blocked_on_main, main_repo, expect_blocked=True
+        )
+
+        allowed_on_main = [
+            "git push",
+            "git push origin main",
+            "git push --force origin feature-x",
+            "git branch -D feature-x",
+            f"git -C {feature_repo} push --force",
+            f"cd {feature_repo} && git push -f",
+        ]
+        _assert_git_commands(
+            "Testing commands on a protected branch that SHOULD NOT be blocked",
+            allowed_on_main, main_repo, expect_blocked=False
+        )
+
+        # Outside a git repository the current branch is unknown.
+        _assert_git_commands(
+            "Testing force push with unknown current branch that SHOULD be blocked",
+            ["git push --force", "git push -f origin"], no_repo, expect_blocked=True
+        )
+        _assert_git_commands(
+            "Testing commands with unknown current branch that SHOULD NOT be blocked",
+            ["git push --force origin feature-x", "git push --force-with-lease"],
+            no_repo, expect_blocked=False
+        )
+
+        print("\nTesting deny reason details:")
+        reason = get_dangerous_git_reason("git push --force origin main", feature_repo)
+        assert reason and "Dangerous git command detected and prevented." in reason, reason
+        assert "protected branch 'main'" in reason, reason
+        reason = get_dangerous_git_reason("git branch -D develop", feature_repo)
+        assert reason and "Deleting protected branch 'develop'" in reason, reason
+        assert get_dangerous_git_reason("git push --force origin feature-x", feature_repo) is None
+        print("  ✓ Deny reasons name the protected branch")
+    finally:
+        for path in (feature_repo, main_repo, no_repo):
+            shutil.rmtree(path, ignore_errors=True)
 
 def test_invalid_tool_input_error_message():
     """Test that error message for invalid tool_input doesn't expose internal types."""
@@ -346,6 +513,8 @@ if __name__ == '__main__':
         test_safe_rm_patterns()
         test_dangerous_git_patterns()
         test_safe_git_patterns()
+        test_protected_branch_names()
+        test_force_push_and_branch_delete_protection()
         test_invalid_tool_input_error_message()
         test_permission_request_allow()
         test_permission_request_deny()
