@@ -28,7 +28,7 @@
 #        ./run_all_tests.sh --verbose    # For verbose output
 ###############################################################################
 
-set -e  # Exit on error
+# No `set -e`: each step records its exit code and the summary reports all results
 
 # Colors
 RED='\033[0;31m'
@@ -112,6 +112,31 @@ fi
 echo ""
 
 ###############################################################################
+# Run Unit Tests - Validate Read-Only Bash (gosu-code-reviewer)
+###############################################################################
+
+echo -e "${YELLOW}>>> Running Validate Read-Only Bash Unit Tests...${NC}"
+echo ""
+
+if [ "$VERBOSE" = true ]; then
+    python3 test/scripts/hooks/test_validate_readonly_bash_for_subagent_unit.py
+    READONLY_UNIT_TEST_EXIT=$?
+else
+    python3 test/scripts/hooks/test_validate_readonly_bash_for_subagent_unit.py > /tmp/readonly_unit_test_output.txt 2>&1
+    READONLY_UNIT_TEST_EXIT=$?
+
+    if [ $READONLY_UNIT_TEST_EXIT -eq 0 ]; then
+        echo -e "${GREEN}✓ Validate Read-Only Bash Unit Tests Passed${NC}"
+    else
+        echo -e "${RED}✗ Validate Read-Only Bash Unit Tests Failed${NC}"
+        echo ""
+        cat /tmp/readonly_unit_test_output.txt
+    fi
+fi
+
+echo ""
+
+###############################################################################
 # Summary
 ###############################################################################
 
@@ -132,9 +157,15 @@ else
     echo -e "Block Dangerous Tool Usages E2E Tests:     ${RED}FAILED ✗${NC}"
 fi
 
+if [ $READONLY_UNIT_TEST_EXIT -eq 0 ]; then
+    echo -e "Validate Read-Only Bash Unit Tests:        ${GREEN}PASSED ✓${NC}"
+else
+    echo -e "Validate Read-Only Bash Unit Tests:        ${RED}FAILED ✗${NC}"
+fi
+
 echo ""
 
-if [ $BLOCK_UNIT_TEST_EXIT -eq 0 ] && [ $BLOCK_E2E_TEST_EXIT -eq 0 ]; then
+if [ $BLOCK_UNIT_TEST_EXIT -eq 0 ] && [ $BLOCK_E2E_TEST_EXIT -eq 0 ] && [ $READONLY_UNIT_TEST_EXIT -eq 0 ]; then
     echo -e "${GREEN}========================================================================${NC}"
     echo -e "${GREEN}✓ ALL TESTS PASSED!${NC}"
     echo -e "${GREEN}========================================================================${NC}"

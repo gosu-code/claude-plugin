@@ -44,6 +44,12 @@ PROJECT_ROOT="$(cd "$SCRIPT_DIR/../../.." && pwd)"
 # Script path
 HOOK_SCRIPT_PATH="$PROJECT_ROOT/plugins/gosu-mcp-core/hooks/block_dangerous_tool_usages.py"
 
+# Isolate from the user's ~/.gosu/settings.json: "autoAllowNonDangerousToolUsage": true
+# there would turn on auto-allow mode and change the expected decisions.
+TEST_HOME="$(mktemp -d)"
+trap 'rm -r "$TEST_HOME"' EXIT
+export HOME="$TEST_HOME"
+
 # Function to test hook with expected decision
 test_hook_decision() {
     local test_name="$1"
