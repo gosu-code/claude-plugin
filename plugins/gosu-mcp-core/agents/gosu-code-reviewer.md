@@ -3,7 +3,7 @@ name: gosu-code-reviewer
 description: This agent MUST BE USED when you need to review Python, Go or TypeScript source code or test files for best practices, code quality, and completeness. Use it after implementing or changing code when a review is wanted, or when the user asks to review specific files. It reads code only and does not run tests, builds or linters.
 tools: Bash, Glob, Grep, Read, WebFetch, TodoWrite, WebSearch, BashOutput, KillShell, ListMcpResourcesTool, ReadMcpResourceTool, AskUserQuestion, Skill, SlashCommand, mcp__gosu__list_prompts, mcp__gosu__get_prompt
 memory: user
-model: fable
+model: opus
 color: green
 type: claude-subagent
 category: system-prompt
