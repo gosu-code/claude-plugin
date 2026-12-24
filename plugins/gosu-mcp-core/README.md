@@ -142,7 +142,9 @@ Utility tool to create new git worktrees with proper setup for development envir
 
 **Features:**
 - Create new worktrees with auto-generated or custom branch names
-- Copy gitignored files (node_modules, .env, .venv, vendor)
+- Carry over installed dependencies (node_modules, Python virtual environments, vendor) through soft links, no re-install needed
+- Warn when the worktree's lockfile differs from the main workspace's
+- Copy local files (.env, go.work)
 - Seed Rust `target` directories so dependencies are not recompiled (`--cargo-target auto|copy|skip`)
 - Symlink local settings
 - Copy staged, modified, or untracked files

@@ -1,10 +1,23 @@
 ---
 name: git-worktree
-description: Utility tool to create new git worktrees with proper setup for development environments. Automates creation, copying, symlinking, and ownership management for smooth developer onboarding or isolated task/feature work.
+description: Create a lightweight git worktree that is ready to use, with all installed dependencies (node_modules, Python virtual environments, vendor, Rust target) carried over through soft links, so nothing has to be re-installed. Use when a task or feature needs an isolated worktree.
 ---
 # git-worktree
 
 This skill provides tools for creating and managing Git worktrees, handling both the setup of a clean environment and synchronization of relevant files (including gitignored or untracked files). The main entrypoint is the Python script `scripts/create_git_worktree.py`.
+
+## Dependencies Are Already Installed
+
+Do NOT run `npm install`, `pnpm install`, `uv sync`, `pip install` or similar after creating a worktree. The dependencies of the main workspace are already available in it.
+
+Install only when:
+- the script logs `... may be outdated. Run ...` (the worktree's lockfile differs from the main workspace's): run the command it gives, or
+- the dependency directory exists in the main workspace but not in the worktree (the log says `Failed to materialize ...` or `Skipping ...`), or
+- your task adds, removes or upgrades a dependency.
+
+Before installing Python packages, activate the worktree's own environment (`source .venv/bin/activate`). If the main workspace's environment is still active, pip, poetry and maturin install into that one.
+
+Installing in the worktree replaces links and does not change the main workspace. Exception: install scripts that patch packages in place (e.g. `patch-package`) write through the links. In such projects run `rm -rf node_modules` in the worktree first; this removes only the links.
 
 ## Key Features
 - Create a new git worktree, or initialize a worktree at a target location
@@ -116,15 +129,19 @@ Cargo projects are detected at the repo root and in subdirectories.
 - After seeding, source files in the worktree get a new modification time so that cargo always rebuilds the workspace crates from the worktree's own sources.
 - `path` dependencies that point outside the repo with a relative path resolve only if the worktree has the same parent directory as the repo (the default).
 - If a seeded build fails with paths of the main workspace in the error (some build scripts store absolute paths), run `cargo clean` in the worktree and build again.
-- PyO3/maturin projects: do NOT run `maturin develop` in the worktree while its `.venv` contains symlinks to the main workspace, as it would install into the main `.venv`. Create a separate virtual environment first.
+- PyO3/maturin projects: `maturin develop` in the worktree installs into the worktree's own `.venv`. Run it before relying on the extension module: a carried-over module was built from the main workspace's code.
 
 ## Notes
 - The new worktree directory will be created in the parent directory specified by `--worktree-parent-dir` (default: cwd's parent directory) and have the name "worktree-agent-no1" (or "worktree-agent-no2" and so on to avoid directory name conflicts)
 - The script materializes staged files and a known list of git-ignored files and directories (e.g., node_modules, .env, .venv, vendor, etc.) into the worktree to help fast setup the worktree for development.
-- Dependency trees (`node_modules`, `.venv`, `vendor`) use the fastest available strategy, in order:
-  1. `clonefile(2)` on macOS/APFS — clones the whole tree copy-on-write in one syscall; worktree edits never leak back to the main workspace.
-  2. Per-package symlinks (e.g. Linux, where clone is unsupported) — each top-level package dir is symlinked to the main workspace (O(packages) instead of O(files)). Dot-entries like `.bin` and `.pnpm` are hard-linked instead, and `.cache` is skipped. Caveat: an in-place write inside a symlinked package (e.g. `pip uninstall` in `.venv`) reaches the main workspace — treat dep trees as read-mostly in the worktree.
-  3. `cp -al` hard links, then a plain copy as final fallbacks.
-- Shared tool caches (`.pnpm-store`, `.ruff_cache`, `.mypy_cache`) are symlinked to the main workspace.
+- How dependencies are carried over (on macOS/APFS, `clonefile(2)` clones each tree copy-on-write instead):
+  - `node_modules`: one soft link per package, also inside `@scope` directories. The `.pnpm`, `.bun` and `.store` package stores are hard-linked, other dot-directories and package manager state files are copied, and `.cache` is skipped. bun projects use hard links instead, because `bun add` can write through package links.
+  - `vendor`: one soft link per top-level directory. For Composer, one per package, with real copies of `vendor/composer` and `vendor/bin`. Bundler's `vendor/bundle` is copied.
+  - Python virtual environments (any name, detected by `pyvenv.cfg`): real directories with one soft link per file. Script shebangs, `activate` scripts and editable installs are rewritten to the worktree, so it imports its own source code. Git-ignored `.py` and `.so` files next to checked-out code (e.g. a generated `_version.py`) are copied for the same reason.
+  - `.env`, `go.work` and `go.work.sum` are copied.
+  - With `--worktree`, dependency directories that already exist in that worktree are kept.
+- Never edit files inside a dependency directory in place (e.g. to debug a package): the edit goes through the soft link to the main workspace. Delete the link and copy the file or package first.
+- The links point to the main workspace. If a package is upgraded or removed there, it changes or breaks in the worktree too; re-install in the worktree in that case.
+- Shared tool caches (`.pnpm-store`, `.ruff_cache`, `.mypy_cache`) are real directories whose subdirectories are symlinked to the main workspace.
 - Symlinks are created for certain dev-local secrets/settings to avoid copying them into the worktree directory.
 - Changing ownership requires appropriate system permissions.

@@ -438,7 +438,8 @@ class TestGitWorktreeCreator(unittest.TestCase):
             self.assertEqual((pkg_a / "index.js").read_text(), "module.exports = 1;")
 
             scope = wt_nm / "@scope"
-            self.assertTrue(scope.is_symlink(), "@scope dirs should be symlinks")
+            self.assertFalse(scope.is_symlink(), "@scope dirs must be real dirs")
+            self.assertTrue((scope / "pkg-b").is_symlink(), "scoped packages should be symlinks")
             self.assertEqual((scope / "pkg-b" / "index.js").read_text(), "module.exports = 2;")
 
             wt_bin = wt_nm / ".bin"
@@ -452,8 +453,8 @@ class TestGitWorktreeCreator(unittest.TestCase):
             self.assertTrue(lock.is_file())
             self.assertFalse(lock.is_symlink(), "metadata files must not be symlinked")
 
-    def test_symlink_children_applies_to_venv_and_vendor(self):
-        """Symlink-children tier applies to .venv and vendor dep dirs too."""
+    def test_symlink_strategy_for_venv_and_vendor(self):
+        """vendor gets per-package symlinks, .venv keeps real directories."""
         args = self.create_mock_args()
         with patch('os.getcwd', return_value=str(self.main_workspace)):
             creator = GitWorktreeCreator(args)
@@ -475,7 +476,7 @@ class TestGitWorktreeCreator(unittest.TestCase):
             wt_venv = worktree_dir / ".venv"
             self.assertTrue(wt_venv.is_dir())
             self.assertFalse(wt_venv.is_symlink())
-            self.assertTrue((wt_venv / "lib").is_symlink(), ".venv children should be symlinks")
+            self.assertFalse((wt_venv / "lib").is_symlink(), ".venv dirs must not be symlinks")
             cfg = wt_venv / "pyvenv.cfg"
             self.assertTrue(cfg.is_file())
             self.assertFalse(cfg.is_symlink(), "pyvenv.cfg must not be symlinked")
@@ -500,6 +501,7 @@ class TestGitWorktreeCreator(unittest.TestCase):
             (self.main_workspace / "packages" / "app1" / "node_modules" / "dep").mkdir(parents=True)
             (self.main_workspace / "packages" / "app1" / "node_modules" / "dep" / "index.js").write_text("2")
             (self.main_workspace / "packages" / "app2" / ".venv" / "lib").mkdir(parents=True)
+            (self.main_workspace / "packages" / "app2" / ".venv" / "pyvenv.cfg").write_text("home = /usr/bin")
             (self.main_workspace / ".env").write_text("KEY=value")
 
             creator.copy_git_ignored_files()
@@ -525,7 +527,6 @@ class TestGitWorktreeCreator(unittest.TestCase):
             (real_pkg / "index.js").write_text("module.exports = 3;")
             (node_modules / "pkg-c").symlink_to(".pnpm/pkg-c@1.0.0/node_modules/pkg-c")
             (node_modules / "dangling").symlink_to("does-not-exist")
-
             with patch('create_git_worktree._try_clonefile', return_value=False):
                 creator.copy_git_ignored_files()
 
@@ -1565,6 +1566,241 @@ class TestRustSupport(unittest.TestCase):
         (self.main / 'new-crate' / 'Cargo.lock').write_text('lock')
         self._run()
         self.assertFalse((self.worktree / 'new-crate').exists())
+
+
+class TestDependencyCarryOver(unittest.TestCase):
+    """Dependencies work in the worktree and never leak into the main workspace."""
+
+    def setUp(self):
+        self.temp_dir = Path(tempfile.mkdtemp()).resolve()
+        self.addCleanup(shutil.rmtree, self.temp_dir)
+        self.main = self.temp_dir / 'main'
+        self.main.mkdir()
+        self.worktree = self.temp_dir / 'worktree-agent-no1'
+        (self.main / '.gitignore').write_text('node_modules\n.venv\nmyenv\n')
+        (self.main / 'uv.lock').write_text('v1')
+        self._git('init')
+        self._git('config', 'user.email', 'test@example.com')
+        self._git('config', 'user.name', 'Test User')
+        self._git('add', '.')
+        self._git('commit', '-m', 'init')
+
+    def _git(self, *args):
+        subprocess.run(['git', *args], cwd=self.main, capture_output=True, check=True)
+
+    def _run(self, **kwargs):
+        args = argparse.Namespace(**{
+            'prompt': ['deps'], 'branch': None, 'worktree': None, 'base_branch': None,
+            'agent_user': None, 'copy_staged': False, 'copy_modified': False,
+            'copy_untracked': False, 'worktree_parent_dir': str(self.temp_dir),
+            'verbose': False, 'cwd_override': str(self.main), **kwargs,
+        })
+        old_cwd = os.getcwd()
+        os.chdir(self.main)
+        try:
+            with patch('create_git_worktree._try_clonefile', return_value=False), \
+                    self.assertLogs('create_git_worktree', 'INFO') as logs:
+                GitWorktreeCreator(args).run()
+        finally:
+            os.chdir(old_cwd)
+        return '\n'.join(logs.output)
+
+    def _make_venv(self, root):
+        """Create a minimal venv layout; returns its site-packages."""
+        site = root / 'lib' / 'python3.12' / 'site-packages'
+        (site / 'pkg').mkdir(parents=True)
+        (root / 'bin').mkdir()
+        (root / 'pyvenv.cfg').write_text('home = /usr/bin')
+        (site / 'pkg' / '__init__.py').write_text('x = 1')
+        (site / 'demo.pth').write_text(f'{self.main}/src\n{self.main}-two/src\n')
+        script = root / 'bin' / 'demo'
+        script.write_text(f'#!{root}/bin/python\n')
+        script.chmod(0o755)
+        (root / 'bin' / 'python').symlink_to(sys.executable)
+        return site
+
+    def test_venv_uses_file_symlinks_and_own_paths(self):
+        for name in ('.venv', 'myenv'):
+            with self.subTest(name):
+                shutil.rmtree(self.main / '.venv', ignore_errors=True)
+                site = self._make_venv(self.main / name)
+                if self.worktree.exists():
+                    self._git('worktree', 'remove', '--force', str(self.worktree))
+                self._run()
+                venv = self.worktree / name
+                copy = venv / site.relative_to(self.main / name)
+
+                self.assertFalse((copy / 'pkg').is_symlink())
+                self.assertTrue((copy / 'pkg' / '__init__.py').is_symlink())
+                self.assertEqual((copy / 'demo.pth').read_text(),
+                                 f'{self.worktree}/src\n{self.main}-two/src\n')
+                self.assertEqual((venv / 'bin' / 'demo').read_text(), f'#!{venv}/bin/python\n')
+                self.assertTrue(os.access(venv / 'bin' / 'demo', os.X_OK))
+                self.assertEqual(os.readlink(venv / 'bin' / 'python'), sys.executable)
+
+                # What pip does on uninstall
+                (copy / 'pkg' / '__init__.py').unlink()
+                self.assertEqual((site / 'pkg' / '__init__.py').read_text(), 'x = 1')
+                self.assertIn(f'{self.main}/src', (site / 'demo.pth').read_text())
+
+    def test_venv_outside_the_repo_is_relocated(self):
+        external = self.temp_dir / 'envs' / 'demo'
+        self._make_venv(external)
+        (self.main / '.venv').symlink_to(external)
+        self._run()
+        venv = self.worktree / '.venv'
+        self.assertFalse(venv.is_symlink())
+        self.assertEqual((venv / 'bin' / 'demo').read_text(), f'#!{venv}/bin/python\n')
+
+    def test_venv_dropped_when_relocation_fails(self):
+        self._make_venv(self.main / '.venv')
+        with patch.object(GitWorktreeCreator, '_relocate_venv', side_effect=OSError('boom')):
+            self._run()
+        self.assertTrue((self.worktree / 'uv.lock').exists())
+        self.assertFalse((self.worktree / '.venv').exists())
+
+    def test_npm_scope_is_a_real_directory(self):
+        package = self.main / 'node_modules' / '@scope' / 'pkg'
+        package.mkdir(parents=True)
+        self._run()
+        scope = self.worktree / 'node_modules' / '@scope'
+        self.assertFalse(scope.is_symlink())
+        self.assertTrue((scope / 'pkg').is_symlink())
+        (scope / 'pkg').unlink()
+        self.assertTrue(package.is_dir())
+
+    def test_bun_packages_are_not_symlinked(self):
+        (self.main / 'bun.lock').write_text('{}')
+        package = self.main / 'apps' / 'web' / 'node_modules' / 'pkg'
+        package.mkdir(parents=True)
+        (package / 'index.js').write_text('main')
+        self._run()
+        copy = self.worktree / 'apps' / 'web' / 'node_modules' / 'pkg'
+        self.assertFalse(copy.is_symlink())
+        # What bun does when it nests a conflicting dependency
+        (copy / 'node_modules').mkdir()
+        self.assertFalse((package / 'node_modules').exists())
+
+    def test_package_manager_state_is_not_shared(self):
+        state_files = [
+            self.main / 'node_modules' / name
+            for name in ('.package-lock.json', '.modules.yaml', '.pnpm/lock.yaml')
+        ]
+        for path in state_files:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text('main')
+        self._run()
+        for path in state_files:
+            with self.subTest(path.name):
+                (self.worktree / path.relative_to(self.main)).write_text('changed')
+                self.assertEqual(path.read_text(), 'main')
+
+    def test_copy_untracked_never_touches_main_dependencies(self):
+        (self.main / '.gitignore').write_text('')
+        vendored = self.main / 'vendor' / 'github.com' / 'x.go'
+        vendored.parent.mkdir(parents=True)
+        vendored.write_text('package x')
+        self._make_venv(self.main / 'myenv')
+        self._run(copy_untracked=True)
+        self.assertEqual(vendored.read_text(), 'package x')
+        self.assertIn(str(self.worktree), (self.worktree / 'myenv' / 'bin' / 'demo').read_text())
+
+    def test_worktree_path_with_space(self):
+        site = self._make_venv(self.main / '.venv')
+        (site / 'demo.dist-info').mkdir()
+        (site / 'demo.dist-info' / 'direct_url.json').write_text(f'{{"url": "file://{self.main}"}}')
+        parent = self.temp_dir / 'my trees'
+        parent.mkdir()
+        self._run(worktree_parent_dir=str(parent))
+        worktree = parent / 'worktree-agent-no1'
+        copy = worktree / site.relative_to(self.main)
+        self.assertIn(f'{worktree}/src\n', (copy / 'demo.pth').read_text())
+        self.assertIn('/my%20trees/', (copy / 'demo.dist-info' / 'direct_url.json').read_text())
+        script = worktree / '.venv' / 'bin' / 'demo'
+        script.write_text(script.read_text() + 'import sys; print(sys.argv[1:])\n')
+        output = subprocess.run([script, 'a b'], capture_output=True, text=True, check=True).stdout
+        self.assertEqual(output, "['a b']\n")
+
+    def test_relocation_respects_path_boundaries(self):
+        site = self._make_venv(self.main / '.venv')
+        (site / 'demo.pth').write_text(f'{self.main}{self.main}\n/opt{self.main}/lib\n')
+        self._run()
+        self.assertEqual((self.worktree / site.relative_to(self.main) / 'demo.pth').read_text(),
+                         f'{self.worktree}{self.main}\n/opt{self.main}/lib\n')
+
+    def test_existing_worktree_keeps_its_dependencies(self):
+        self._make_venv(self.main / 'myenv')
+        (self.main / 'node_modules' / 'pkg').mkdir(parents=True)
+        self._git('worktree', 'add', str(self.worktree))
+        for name in ('myenv', 'node_modules'):
+            (self.worktree / name).mkdir()
+            (self.worktree / name / 'own').write_text('own')
+        self._run(worktree=str(self.worktree))
+        for name in ('myenv', 'node_modules'):
+            self.assertEqual([p.name for p in (self.worktree / name).iterdir()], ['own'])
+
+    def test_generated_python_modules_are_carried(self):
+        (self.main / '.gitignore').write_text('.venv\n_version.py\nout\n')
+        (self.main / 'src').mkdir()
+        (self.main / 'src' / 'demo.py').write_text('')
+        self._git('add', '.')
+        self._git('commit', '-m', 'src')
+        (self.main / 'src' / '_version.py').write_text('v = 1')
+        (self.main / 'out').mkdir()
+        (self.main / 'out' / 'x.py').write_text('')
+        self._make_venv(self.main / '.venv')
+        self._run()
+        self.assertEqual((self.worktree / 'src' / '_version.py').read_text(), 'v = 1')
+        self.assertFalse((self.worktree / 'out').exists())
+
+    def test_missing_editable_source_is_reported(self):
+        self._make_venv(self.main / '.venv')
+        self.assertIn(f'needs {self.worktree}/src', self._run())
+
+    def test_shared_cache_stays_ignored_by_git(self):
+        (self.main / '.gitignore').write_text('.mypy_cache/\n')
+        self._git('commit', '-am', 'ignore')
+        (self.main / '.mypy_cache' / '3.12').mkdir(parents=True)
+        self._run()
+        self.assertTrue((self.worktree / '.mypy_cache' / '3.12').is_symlink())
+        status = subprocess.run(['git', 'status', '--porcelain'], cwd=self.worktree,
+                                capture_output=True, text=True, check=True)
+        self.assertEqual(status.stdout, '')
+
+    def test_non_standard_venv_is_skipped(self):
+        (self.main / '.venv' / 'conda-meta').mkdir(parents=True)
+        self.assertIn('no pyvenv.cfg', self._run())
+        self.assertFalse((self.worktree / '.venv').exists())
+
+    def test_single_files_are_independent(self):
+        (self.main / '.gitignore').write_text('.env\ngo.work\n')
+        for name in ('.env', 'go.work'):
+            (self.main / name).write_text('main')
+        self._run()
+        for name in ('.env', 'go.work'):
+            (self.worktree / name).write_text('changed')
+            self.assertEqual((self.main / name).read_text(), 'main')
+
+    def test_composer_vendor(self):
+        (self.main / '.gitignore').write_text('vendor')
+        vendor = self.main / 'vendor'
+        for path in ('composer/installed.json', 'bin/tool', 'org/pkg/a.php'):
+            (vendor / path).parent.mkdir(parents=True)
+            (vendor / path).write_text('main')
+        self._run()
+        copy = self.worktree / 'vendor'
+        self.assertFalse((copy / 'org').is_symlink())
+        self.assertTrue((copy / 'org' / 'pkg').is_symlink())
+        for path in ('composer/installed.json', 'bin/tool'):
+            (copy / path).write_text('changed')
+            self.assertEqual((vendor / path).read_text(), 'main')
+
+    def test_outdated_lockfile_warning(self):
+        self._make_venv(self.main / '.venv')
+        self.assertNotIn('may be outdated', self._run())
+        (self.main / 'uv.lock').write_text('v2')
+        self.worktree = self.temp_dir / 'worktree-agent-no2'
+        self.assertIn(f'UV_PROJECT_ENVIRONMENT={self.worktree}/.venv uv sync', self._run())
 
 
 class TestClaudeHookMode(unittest.TestCase):

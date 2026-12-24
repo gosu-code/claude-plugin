@@ -39,6 +39,7 @@ import shutil
 import logging
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
+from urllib.parse import quote
 import re
 
 # Set up logging
@@ -114,6 +115,10 @@ class GitWorktreeCreator:
         self.worktree_dir: Path = self.worktree_parent_dir / 'worktree'
         self.branch_name = "agent/default-branch-name"
         self.base_branch = args.base_branch if hasattr(args, 'base_branch') else None
+        # (relative dependency dir, lockfiles) pairs carried into the worktree
+        self._carried_dependencies = []
+        # Relative paths of everything copy_git_ignored_files put in the worktree
+        self._carried_paths = set()
         
     def run_command(self, cmd, cwd=None, check=True):
         """Execute a shell command and return the result."""
@@ -365,7 +370,12 @@ class GitWorktreeCreator:
     # main write-through leak vector under the symlink strategy.
     _SYMLINK_SKIP_CHILDREN = frozenset({'.cache'})
 
-    def _symlink_children(self, src_dir, dst_dir):
+    # Content-addressed package stores: hard-linked, because they are large and
+    # package managers replace rather than rewrite the files inside. All other
+    # dot-directories (``.bin``, ``.prisma``) are small and copied.
+    _PACKAGE_STORE_NAMES = frozenset({'.pnpm', '.bun', '.store'})
+
+    def _symlink_children(self, src_dir, dst_dir, expand=False):
         """Materialize dst_dir by symlinking each top-level child of src_dir.
 
         O(packages) instead of O(files): a node_modules with 200k files but
@@ -374,12 +384,17 @@ class GitWorktreeCreator:
 
         Node resolves modules through realpath by default, so a symlinked
         package finds its own dependencies in the main workspace's complete
-        tree. Dot-entries (``.bin``, ``.pnpm``, lockfile metadata) are
-        hard-linked/copied instead of symlinked so tools that rewrite them
-        don't reach into the main workspace; ``.cache`` is skipped entirely.
+        tree. Package stores (``.pnpm``) are hard-linked, other dot-directories
+        and all plain files (``.bin``, ``.package-lock.json``) are real copies,
+        so installs don't reach into the main workspace; ``.cache`` is skipped.
         Symlink entries (pnpm's top-level layout) are recreated verbatim so
         relative targets keep resolving inside this worktree. A per-child
-        failure falls back to hard-link/copy and never aborts the dir.
+        failure falls back to a real copy and never aborts the dir.
+
+        npm scopes (``@scope``) become real directories with one symlink per
+        package. Symlinking the scope itself would let ``npm install`` in the
+        worktree add or delete packages in the main workspace. ``expand``
+        treats every directory like a scope (Composer's ``vendor/<org>``).
         """
         dst_dir.mkdir(parents=True, exist_ok=True)
         with os.scandir(src_dir) as it:
@@ -396,20 +411,26 @@ class GitWorktreeCreator:
                 if entry.is_symlink():
                     dst.symlink_to(os.readlink(entry.path))
                 elif entry.is_dir(follow_symlinks=False):
-                    if name.startswith('.'):
+                    if name in self._PACKAGE_STORE_NAMES:
                         self._link_tree(src, dst)
+                        self._unshare_files(src, dst)
+                    elif name.startswith('.'):
+                        shutil.copytree(src, dst, symlinks=True)
+                    elif expand or name.startswith('@'):
+                        self._symlink_children(src, dst)
                     else:
                         dst.symlink_to(src, target_is_directory=True)
                 else:
-                    self._link_or_copy_file(src, dst)
+                    # Package manager state, e.g. npm's .package-lock.json
+                    shutil.copy2(src, dst)
             except OSError as e:
                 logger.debug(f"symlink-children entry {src} failed ({e}); falling back")
                 try:
                     self._clear_dst(dst)
                     if entry.is_dir(follow_symlinks=False):
-                        self._link_tree(src, dst)
+                        shutil.copytree(src, dst, symlinks=True)
                     else:
-                        self._link_or_copy_file(src, dst)
+                        shutil.copy2(src, dst)
                 except (OSError, shutil.Error) as e2:
                     failures += 1
                     logger.warning(f"Failed to materialize {src}: {e2}")
@@ -419,30 +440,62 @@ class GitWorktreeCreator:
             )
         return 'symlinked-children'
 
+    def _materialize_vendor(self, src, dst):
+        """Symlink ``vendor`` children, keeping Composer and Bundler state separate.
+
+        PHP resolves ``__DIR__`` through symlinks, so a symlinked
+        ``vendor/composer`` would autoload the main workspace's classes.
+        """
+        self._clear_dst(dst)
+        if _try_clonefile(src, dst):
+            return 'cloned'
+        is_composer = (src / 'composer').is_dir()
+        self._symlink_children(src, dst, expand=is_composer)
+        for name in (('composer', 'bin') if is_composer else ('bundle',)):
+            if (src / name).is_dir():
+                self._clear_dst(dst / name)
+                shutil.copytree(src / name, dst / name, symlinks=True)
+        return 'symlinked-children'
+
+    @staticmethod
+    def _unshare_files(src_dir, dst_dir):
+        """Replace hard-linked files directly inside ``dst_dir`` with real copies."""
+        with os.scandir(src_dir) as it:
+            for entry in it:
+                if entry.is_file(follow_symlinks=False):
+                    dst = dst_dir / entry.name
+                    dst.unlink(missing_ok=True)
+                    shutil.copy2(entry.path, dst)
+
     def _symlink_dir(self, src_dir, dst_dir):
-        """Replace ``dst_dir`` with a symlink pointing at ``src_dir``.
+        """Recreate ``dst_dir`` with symlinks to the directories in ``src_dir``.
 
         Used for shared content-addressed caches where sharing is the point.
-        Symlinking is O(1) versus O(files) for the hard-link path.
+        ``dst_dir`` itself is a real directory: git ignore rules with a trailing
+        slash (``.mypy_cache/``) do not match a symlink, which would then show
+        up as an untracked file and could be committed.
         """
         self._clear_dst(dst_dir)
-        dst_dir.parent.mkdir(parents=True, exist_ok=True)
-        dst_dir.symlink_to(src_dir, target_is_directory=True)
+        dst_dir.mkdir(parents=True)
+        with os.scandir(src_dir) as it:
+            for entry in it:
+                if entry.is_dir():
+                    (dst_dir / entry.name).symlink_to(entry.path, target_is_directory=True)
+                else:
+                    shutil.copy2(entry.path, dst_dir / entry.name)
 
     # Shared content-addressed caches — symlinked into the worktree so state
     # is naturally shared with the main workspace. pnpm stores content by
     # hash, ruff/mypy invalidate by hash, so sharing is safe and O(1).
-    # NOTE: ``.venv`` is intentionally NOT here — ``pip install`` mutates
-    # files in place, which would leak across worktrees through a symlink.
+    # NOTE: ``.venv`` is intentionally NOT here — installs would leak across
+    # worktrees through a directory symlink.
     _CACHE_DIR_NAMES = frozenset({'.pnpm-store', '.ruff_cache', '.mypy_cache'})
     # Dependency trees — materialized via the ``_link_tree`` ladder with
     # per-package symlinks enabled: clonefile (CoW, fully independent) →
-    # symlink-children → cp -al hard links → copy. Under the symlink tier
-    # (non-APFS hosts) an in-place write inside a package — e.g. ``pip
-    # uninstall`` in ``.venv`` — reaches the main workspace; dep trees are
-    # treated as read-mostly by worktree agents.
+    # symlink-children → cp -al hard links → copy. Python virtual environments
+    # (any name) use file-level symlinks instead; see ``_materialize_venv``.
     _DEP_DIR_NAMES = frozenset({'node_modules', 'vendor', '.venv'})
-    # Single files — cloned or hard-linked.
+    # Single files — always real copies: ``go work use`` rewrites in place.
     _IGNORED_FILE_NAMES = frozenset({
         '.env', 'go.work', 'go.work.sum',
     })
@@ -455,6 +508,28 @@ class GitWorktreeCreator:
     # Largest cargo ``target`` dir that ``--cargo-target auto`` copies for real
     # when the filesystem has no copy-on-write support.
     _CARGO_TARGET_COPY_LIMIT = 2 * 1024 ** 3
+
+    # Lockfiles that describe a dependency directory next to them, with the
+    # command that brings the dependencies back in sync.
+    _NODE_LOCKFILES = {
+        'package-lock.json': 'npm ci',
+        'pnpm-lock.yaml': 'pnpm install --frozen-lockfile',
+        'yarn.lock': 'rm -rf node_modules && yarn install',
+        'bun.lock': 'bun install --frozen-lockfile',
+        'bun.lockb': 'bun install --frozen-lockfile',
+    }
+    # ``{venv}`` is the worktree's environment: an activated main venv must not
+    # receive the packages.
+    _PYTHON_LOCKFILES = {
+        'uv.lock': 'UV_PROJECT_ENVIRONMENT={venv} uv sync',
+        'poetry.lock': 'VIRTUAL_ENV={venv} poetry install',
+        'requirements.txt': '{venv}/bin/python -m pip install -r requirements.txt',
+    }
+
+    @staticmethod
+    def _is_venv(path):
+        """Return True when ``path`` is a Python virtual environment."""
+        return (path / 'pyvenv.cfg').is_file()
 
     @staticmethod
     def _is_cargo_target(path):
@@ -479,7 +554,7 @@ class GitWorktreeCreator:
         """Find candidate ignored files/dirs at workspace root and up to depth 5.
 
         Returns a list of absolute source paths whose basename is in ``all_names``,
-        plus cargo ``target`` directories and local Rust files.
+        plus virtual environments, cargo ``target`` directories and local Rust files.
         Limiting traversal depth avoids the cost of a full workspace walk while 
         supporting nested architectures like deep monorepos.
         """
@@ -506,7 +581,7 @@ class GitWorktreeCreator:
                         p = Path(entry.path)
                         if (
                             entry.name in all_names
-                            or (is_dir and self._is_cargo_target(p))
+                            or (is_dir and (self._is_cargo_target(p) or self._is_venv(p)))
                             or (not is_dir and self._is_cargo_local_file(p))
                         ):
                             if p not in seen:
@@ -564,6 +639,170 @@ class GitWorktreeCreator:
                 if out_path == rel or out_path.startswith(rel + '/'):
                     tracked.add(target)
         return tracked
+
+    def _uses_bun(self, package_dir):
+        """Return True when a bun lockfile exists in ``package_dir`` or above it.
+
+        bun nests conflicting versions inside an installed package without
+        replacing a symlinked one, which would write into the main workspace.
+        """
+        directory = package_dir
+        while True:
+            if (directory / 'bun.lock').is_file() or (directory / 'bun.lockb').is_file():
+                return True
+            if directory == self.main_workspace or directory == directory.parent:
+                return False
+            directory = directory.parent
+
+    def _materialize_venv(self, src, dst):
+        """Recreate a virtual environment with real directories and file symlinks.
+
+        Directories are never symlinked: pip and uv delete a package's files
+        one by one, which through a directory symlink would delete them from
+        the main workspace. With one symlink per file they only remove links.
+
+        Files that record the main workspace's path (script shebangs, activate
+        scripts, editable installs) are rewritten, so the worktree imports its
+        own source code and its ``pip`` installs into its own environment.
+        """
+        self._clear_dst(dst)
+        src = src.resolve()
+        try:
+            mode = 'venv-cloned'
+            if not _try_clonefile(src, dst):
+                mode = 'venv-symlinked'
+
+                def link_file(src_file, dst_file):
+                    if os.path.dirname(src_file) == str(src):
+                        # pyvenv.cfg, uv's .lock
+                        shutil.copy2(src_file, dst_file)
+                    else:
+                        os.symlink(src_file, dst_file)
+                    return dst_file
+
+                shutil.copytree(src, dst, symlinks=True, copy_function=link_file)
+            self._relocate_venv(src, dst)
+            return mode
+        except Exception:
+            # A venv that still points to the main workspace would silently
+            # run the main workspace's code.
+            self._clear_dst(dst)
+            raise
+
+    def _relocate_venv(self, src, dst):
+        """Replace main workspace paths with worktree paths in the venv at ``dst``."""
+        worktree = str(self.worktree_dir.resolve())
+        new_paths = {
+            str(src): os.path.join(worktree, str(dst.relative_to(self.worktree_dir))),
+            str(self.main_workspace): worktree,
+            str(self.main_workspace.resolve()): worktree,
+        }
+
+        def relocate(content, encode):
+            replacements = {os.fsencode(encode(old)): os.fsencode(encode(new))
+                            for old, new in new_paths.items()}
+            # Longest first. The boundaries skip siblings (/repo-two) and
+            # paths that only contain the repo path (/opt/repo).
+            pattern = re.compile(
+                rb'(?<![\w.-])(?:'
+                + b'|'.join(re.escape(old) for old in sorted(replacements, key=len, reverse=True))
+                + rb')(?![\w.-])'
+            )
+            return pattern.sub(lambda match: replacements[match.group()], content)
+
+        # pyvenv.cfg is left alone: ``home`` is the base interpreter.
+        candidates = list(dst.glob('bin/*'))
+        for name in ('*.pth', '*.egg-link', '*.py', '*.dist-info/direct_url.json'):
+            candidates.extend(dst.glob(f'lib/python*/site-packages/{name}'))
+        for path in candidates:
+            if not path.is_file() or path.stat().st_size > 1024 ** 2:
+                continue
+            content = path.read_bytes()
+            if b'\x00' in content:
+                continue
+            # direct_url.json stores percent-encoded file URLs
+            relocated = relocate(content, quote if path.name == 'direct_url.json' else str)
+            if relocated == content:
+                continue
+            if path.parent.name == 'bin':
+                relocated = self._portable_shebang(relocated)
+            # Replace the link; writing through it would change the main venv.
+            file_mode = path.stat().st_mode
+            path.unlink()
+            path.write_bytes(relocated)
+            path.chmod(file_mode)
+            if path.suffix == '.pth':
+                for line in os.fsdecode(relocated).splitlines():
+                    if line.startswith(worktree + os.sep) and not os.path.exists(line):
+                        logger.warning(
+                            f"Editable install {path.name} needs {line}, which is not in the worktree "
+                            f"(git-ignored or a submodule?)"
+                        )
+
+    @staticmethod
+    def _portable_shebang(content):
+        """Rewrite a Python shebang the kernel cannot run (spaces or too long).
+
+        Uses the same ``/bin/sh`` header as pip.
+        """
+        first, separator, rest = content.partition(b'\n')
+        if not first.startswith(b'#!/') or (b' ' not in first and len(first) <= 127):
+            return content
+        interpreter = first[2:]
+        if not os.path.basename(interpreter).startswith(b'python'):
+            return content
+        return b'#!/bin/sh\n\'\'\'exec\' "' + interpreter + b'" "$0" "$@"\n\' \'\'\'' + separator + rest
+
+    def _carry_generated_modules(self):
+        """Copy git-ignored Python modules that sit next to checked-out code.
+
+        Editable installs import from the worktree, which lacks generated files
+        such as setuptools-scm's ``_version.py`` or in-place built extensions.
+        """
+        result = subprocess.run(
+            ['git', 'ls-files', '-z', '--others', '--ignored', '--exclude-standard',
+             '--', '*.py', '*.so'],
+            cwd=self.main_workspace, capture_output=True, text=True, check=True,
+        )
+        count = 0
+        for name in filter(None, result.stdout.split('\x00')):
+            dst = self.worktree_dir / name
+            if (self._is_carried(name) or not dst.parent.is_dir() or os.path.lexists(dst)
+                    or not self._is_inside_worktree(dst)):
+                continue
+            shutil.copy2(self.main_workspace / name, dst)
+            count += 1
+        if count:
+            logger.info(f"Copied {count} git-ignored Python module(s) for editable installs")
+
+    def _is_carried(self, rel_path):
+        """Return True when ``rel_path`` is at or below an already carried target."""
+        path = Path(rel_path)
+        return any(path == carried or carried in path.parents for carried in self._carried_paths)
+
+    def _is_inside_worktree(self, dst):
+        """Return True unless a symlinked parent leads out of the worktree."""
+        return dst.parent.resolve().is_relative_to(self.worktree_dir.resolve())
+
+    def _warn_outdated_dependencies(self):
+        """Warn when a lockfile in the worktree differs from the main workspace's.
+
+        The carried-over dependencies match the main workspace, so another base
+        branch can need different versions.
+        """
+        for rel_path, lockfiles in self._carried_dependencies:
+            for name, command in lockfiles.items():
+                rel_lock = rel_path.parent / name
+                main_lock = self.main_workspace / rel_lock
+                worktree_lock = self.worktree_dir / rel_lock
+                if not (main_lock.is_file() and worktree_lock.is_file()):
+                    continue
+                if main_lock.read_bytes() != worktree_lock.read_bytes():
+                    logger.warning(
+                        f"{rel_lock} differs from the main workspace, {rel_path} may be outdated. "
+                        f"Run `{command.format(venv=shlex.quote(str(self.worktree_dir.resolve() / rel_path)))}` "
+                        f"in {worktree_lock.parent}"
+                    )
 
     def _cargo_target_ignore(self, directory, names):
         """``copytree`` ignore callback: skip cargo's incremental caches.
@@ -750,15 +989,34 @@ class GitWorktreeCreator:
             return None
         if name == 'Cargo.lock' and not (dst.parent / 'Cargo.toml').is_file():
             return None
+        if name == '.venv' and src.is_dir() and not self._is_venv(src):
+            logger.info(f"Skipping {rel_path}: not a standard virtual environment (no pyvenv.cfg)")
+            return None
+        if (
+            self.args.worktree and dst.is_dir() and not dst.is_symlink()
+            and (name in self._DEP_DIR_NAMES or self._is_venv(src))
+        ):
+            logger.info(f"Keeping {rel_path}: the existing worktree has its own")
+            return None
         dst.parent.mkdir(parents=True, exist_ok=True)
         if name in self._CACHE_DIR_NAMES and src.is_dir():
             self._symlink_dir(src, dst)
             return 'cache-symlinked'
+        if src.is_dir() and self._is_venv(src):
+            return self._materialize_venv(src, dst)
+        if name == 'vendor' and src.is_dir():
+            return self._materialize_vendor(src, dst)
+        if name == 'node_modules' and src.is_dir() and self._uses_bun(src.parent):
+            mode = self._link_tree(src, dst)
+            if mode == 'linked':
+                self._unshare_files(src, dst)
+            return mode
         if name in self._DEP_DIR_NAMES and src.is_dir():
             return self._link_tree(src, dst, symlink_children_ok=True)
         if src.is_file():
             self._clear_dst(dst)
-            return self._link_or_copy_file(src, dst)
+            shutil.copy2(src, dst)
+            return 'copied'
         return None
 
     def copy_git_ignored_files(self):
@@ -768,12 +1026,12 @@ class GitWorktreeCreator:
           - Shared caches (``.pnpm-store``, ``.ruff_cache``, ``.mypy_cache``)
             are *symlinked* — O(1), and these tools are designed to share
             state across workspaces.
-          - Dependency trees (``node_modules``, ``vendor``, ``.venv``) go
+          - Python virtual environments get real directories with one symlink
+            per file; see ``_materialize_venv``.
+          - Dependency trees (``node_modules``, ``vendor``) go
             through the ``_link_tree`` ladder with per-package symlinks
             enabled: clonefile → symlink-children → cp -al → copy.
-          - Single files (``.env``, ``go.work``, ``go.work.sum``) are
-            cloned or hard-linked, falling back to copy on cross-device
-            errors. Local Rust files are never hard-linked.
+          - Single files (``.env``, ``go.work``, local Rust files) are copied.
           - Cargo ``target`` dirs are cloned or copied, never linked; see
             ``_seed_cargo_target``.
           - Targets are materialized concurrently: they are never nested in
@@ -795,6 +1053,8 @@ class GitWorktreeCreator:
             return
 
         counts = {}
+        self._carried_dependencies = []
+        self._carried_paths = set()
         seeded_targets = []
         failed = 0
         max_workers = min(len(targets), os.cpu_count() or 4)
@@ -807,12 +1067,23 @@ class GitWorktreeCreator:
                     mode = future.result()
                     if mode:
                         counts[mode] = counts.get(mode, 0) + 1
+                        self._carried_paths.add(rel_path)
+                        if mode.startswith('venv-'):
+                            self._carried_dependencies.append((rel_path, self._PYTHON_LOCKFILES))
+                        elif src.name == 'node_modules':
+                            self._carried_dependencies.append((rel_path, self._NODE_LOCKFILES))
                         if mode.startswith('cargo-target-'):
                             seeded_targets.append(self.worktree_dir / rel_path)
                         logger.debug(f"{mode}: {rel_path}")
                 except Exception as e:
                     failed += 1
                     logger.warning(f"Failed to materialize {rel_path}: {e}")
+
+        if any(mode.startswith('venv-') for mode in counts):
+            try:
+                self._carry_generated_modules()
+            except (OSError, subprocess.SubprocessError) as e:
+                logger.warning(f"Failed to copy git-ignored Python modules: {e}")
 
         if seeded_targets:
             try:
@@ -1023,9 +1294,12 @@ class GitWorktreeCreator:
         for rel_path in rel_paths:
             src = self.main_workspace / rel_path
             dst = self.worktree_dir / rel_path
-            if not src.exists():
+            if not src.exists() or self._is_carried(rel_path):
                 continue
             try:
+                if not self._is_inside_worktree(dst):
+                    # Writing here would delete or change the main workspace's file.
+                    raise OSError('its directory is a symlink out of the worktree')
                 dst.parent.mkdir(parents=True, exist_ok=True)
                 if cargo_repo:
                     mode = self._copy_user_path_fresh(src, dst)
@@ -1098,6 +1372,10 @@ class GitWorktreeCreator:
             self.set_ownership()
             # Step 7: Verify worktree
             self.verify_worktree()
+            try:
+                self._warn_outdated_dependencies()
+            except OSError as e:
+                logger.warning(f"Failed to compare lockfiles: {e}")
             logger.info(f"Successfully created and configured worktree at: {self.worktree_dir}")
         except Exception as e:
             logger.error(f"Failed to create worktree: {e}")
