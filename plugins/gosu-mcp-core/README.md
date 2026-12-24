@@ -143,6 +143,7 @@ Utility tool to create new git worktrees with proper setup for development envir
 **Features:**
 - Create new worktrees with auto-generated or custom branch names
 - Copy gitignored files (node_modules, .env, .venv, vendor)
+- Seed Rust `target` directories so dependencies are not recompiled (`--cargo-target auto|copy|skip`)
 - Symlink local settings
 - Copy staged, modified, or untracked files
 - Change worktree ownership for agent workflows
@@ -216,7 +217,7 @@ Makes Claude Code use the `git-worktree` skill script whenever it needs a worktr
 **On WorktreeCreate:**
 - Creates `worktree-agent-noN` next to the repository root (also when Claude's current directory is a subdirectory or another worktree)
 - Creates a new `agent/<name>` branch from the current HEAD
-- Copies staged files and known git-ignored files (`node_modules`, `.env`, `.venv`, ...) into the worktree
+- Copies staged files and known git-ignored files (`node_modules`, `.env`, `.venv`, Rust `target`, ...) into the worktree
 
 **On WorktreeRemove:**
 - Removes the worktree directory, including uncommitted changes in it
@@ -273,6 +274,7 @@ cd ../worktree-agent-no1
 git status
 go mod verify  # for Go projects
 npm list       # for Node.js projects
+cargo check --workspace --locked  # for Rust projects
 ```
 
 ## Troubleshooting

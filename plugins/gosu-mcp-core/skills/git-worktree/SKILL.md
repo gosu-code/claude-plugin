@@ -10,10 +10,11 @@ This skill provides tools for creating and managing Git worktrees, handling both
 - Create a new git worktree, or initialize a worktree at a target location
 - Generate or customize branch names from task prompts
 - Copy over selected git-ignored files and directories (e.g., node_modules, .env, .venv, vendor, etc.)
+- Seed Rust `target` directories so the worktree does not recompile every dependency
 - Create symbolic links for local settings (e.g., .claude/settings.local.json)
 - Optionally copy staged, modified, or untracked files into the new worktree
 - Change the worktree directory owner (if needed, e.g., for VSCode agents)
-- Run environment-specific checks to verify the new worktree's integrity (git, go, npm, etc.)
+- Run environment-specific checks to verify the new worktree's integrity (git, go, npm, cargo, etc.)
 
 ## Requirements
 - Python 3.x
@@ -23,7 +24,7 @@ This skill provides tools for creating and managing Git worktrees, handling both
 ## Usage
 
 ```bash
-python3 scripts/create_git_worktree.py [prompt words ...] [--branch BRANCH | --worktree WORKTREE_DIR] [--base-branch BASE_BRANCH] [--agent-user USER] [--no-copy-staged] [--copy-modified] [--copy-untracked] [--worktree-parent-dir DIR] [--verbose]
+python3 scripts/create_git_worktree.py [prompt words ...] [--branch BRANCH | --worktree WORKTREE_DIR] [--base-branch BASE_BRANCH] [--agent-user USER] [--no-copy-staged] [--copy-modified] [--copy-untracked] [--cargo-target {auto,copy,skip}] [--worktree-parent-dir DIR] [--verbose]
 ```
 
 ### Main Arguments
@@ -36,6 +37,10 @@ python3 scripts/create_git_worktree.py [prompt words ...] [--branch BRANCH | --w
 - `--no-copy-staged`: Prevents copying staged files into the new worktree (default = copy staged files)
 - `--copy-modified`: Also copy modified-but-not-staged files
 - `--copy-untracked`: Also copy untracked files
+- `--cargo-target`: How to seed Rust `target` directories (default = `auto`)
+  - `auto`: copy-on-write clone where the filesystem supports it, otherwise a real copy if it is at most 2 GiB
+  - `copy`: same as `auto`, without the size limit
+  - `skip`: start with an empty `target`
 - `--worktree-parent-dir`: The parent dir in which to place the new worktree dir
 - `--verbose`, `-v`: Enable debug/verbose logging
 
@@ -53,6 +58,9 @@ python3 scripts/create_git_worktree.py implement new API --branch feature/new-ap
 
 # Create worktree from remote branch
 python3 scripts/create_git_worktree.py hotfix critical bug --branch hotfix/security-patch --base-branch origin/release-1.0
+
+# Rust project with a very large target dir: copy it anyway
+python3 scripts/create_git_worktree.py refactor parser --cargo-target copy
 
 # Use an existing worktree dir created earlier
 python3 scripts/create_git_worktree.py "apply patch" --worktree /workspaces/worktree-agent-no1
@@ -91,6 +99,24 @@ python3 scripts/create_git_worktree.py --claude-hook < hook_payload.json
   - `pnpm dedupe --check` if this this Node.js project is using `pnpm`
   - `python -m pip freeze -r requirements.txt` if this is a Python project contain a requirements file.
   - `uv tree` if this Python project  is using `uv`
+
+  - `cargo fetch --locked` then `cargo check --workspace --locked` if this is a Rust project, run in the directory that contains `Cargo.toml`. Expect the workspace's own crates to be rebuilt; dependencies should be reused. Omit `--locked` if the project has no `Cargo.lock`.
+
+## Rust Projects
+
+Cargo projects are detected at the repo root and in subdirectories.
+
+- `target/` is cloned or copied, never symlinked or hard-linked: cargo rewrites files in it in place, so sharing would affect builds in the main workspace. Without copy-on-write support, `incremental/` caches are left out.
+- `target/` is not seeded when: a cargo build is running in it, it is over the 2 GiB limit of `auto`, `--cargo-target skip` or `--worktree` is used, `CARGO_TARGET_DIR` or `CARGO_BUILD_TARGET_DIR` is set, or the worktree has no matching `Cargo.toml`. The log states the reason.
+- Cargo builds in the main workspace wait while `target/` is being copied.
+- `build.target-dir` in `.cargo/config.toml` is not evaluated. Use `--cargo-target skip` if the project sets it.
+- Do NOT share one `CARGO_TARGET_DIR` between worktrees: cargo compares modification times, so it can run code built from another worktree. Set a separate directory per worktree.
+- Untracked or git-ignored `Cargo.lock`, `.cargo/config.toml` and `rust-toolchain(.toml)` files are brought over. They are independent copies, and a version that already exists in the worktree is kept.
+- Staged, modified and untracked files are independent copies in Rust repos (never hard links), because `cargo fmt` rewrites files in place.
+- After seeding, source files in the worktree get a new modification time so that cargo always rebuilds the workspace crates from the worktree's own sources.
+- `path` dependencies that point outside the repo with a relative path resolve only if the worktree has the same parent directory as the repo (the default).
+- If a seeded build fails with paths of the main workspace in the error (some build scripts store absolute paths), run `cargo clean` in the worktree and build again.
+- PyO3/maturin projects: do NOT run `maturin develop` in the worktree while its `.venv` contains symlinks to the main workspace, as it would install into the main `.venv`. Create a separate virtual environment first.
 
 ## Notes
 - The new worktree directory will be created in the parent directory specified by `--worktree-parent-dir` (default: cwd's parent directory) and have the name "worktree-agent-no1" (or "worktree-agent-no2" and so on to avoid directory name conflicts)

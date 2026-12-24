@@ -28,6 +28,7 @@ Tests the GitWorktreeCreator class functionality including:
 - Command execution
 """
 
+import fcntl
 import unittest
 import tempfile
 import shutil
@@ -1334,6 +1335,236 @@ class TestGitWorktreeCreator(unittest.TestCase):
                         creator.create_worktree()
 
                     self.assertIn("not found", str(context.exception))
+
+
+class TestRustSupport(unittest.TestCase):
+    """Rust/cargo support, using fake target dirs (no cargo needed)."""
+
+    def setUp(self):
+        self.temp_dir = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.temp_dir)
+        env = patch.dict(os.environ)
+        env.start()
+        self.addCleanup(env.stop)
+        os.environ.pop('CARGO_TARGET_DIR', None)
+        os.environ.pop('CARGO_BUILD_TARGET_DIR', None)
+
+        self.main = self.temp_dir / 'main'
+        self.crate = self.main / 'rust'
+        (self.crate / 'src').mkdir(parents=True)
+        (self.crate / 'Cargo.toml').write_text('[package]')
+        (self.crate / 'src' / 'main.rs').write_text('fn main() {}')
+        (self.main / '.gitignore').write_text('target/\nCargo.lock\n.cargo/\n')
+        self._git('init')
+        self._git('config', 'user.email', 'test@example.com')
+        self._git('config', 'user.name', 'Test User')
+        self._git('add', '.')
+        self._git('commit', '-m', 'init')
+        self.worktree = self.temp_dir / 'worktree-agent-no1'
+
+    def _git(self, *args):
+        subprocess.run(['git', *args], cwd=self.main, capture_output=True, check=True)
+
+    def _make_target(self):
+        target = self.crate / 'target'
+        debug = target / 'debug'
+        (debug / 'deps').mkdir(parents=True)
+        (debug / 'incremental').mkdir()
+        (target / '.rustc_info.json').write_text('{}')
+        (debug / '.cargo-lock').write_text('')
+        (debug / 'incremental' / 'cache.bin').write_text('cache')
+        (debug / 'deps' / 'app').write_text('binary')
+        os.link(debug / 'deps' / 'app', debug / 'app')
+        os.utime(debug / 'deps' / 'app', (1_000_000, 1_000_000))
+        return target
+
+    def _run(self, *, clone=False, **kwargs):
+        """Create a worktree; CoW is disabled by default to test the copy tier."""
+        args = argparse.Namespace(**{
+            'prompt': ['rust'], 'branch': None, 'worktree': None, 'base_branch': None,
+            'agent_user': None, 'copy_staged': True, 'copy_modified': False,
+            'copy_untracked': False, 'worktree_parent_dir': str(self.temp_dir),
+            'verbose': False, 'cwd_override': str(self.main), **kwargs,
+        })
+        old_cwd = os.getcwd()
+        os.chdir(self.main)
+        try:
+            creator = GitWorktreeCreator(args)
+            if clone:
+                creator.run()
+            else:
+                with patch('create_git_worktree._try_clonefile', return_value=False), \
+                        patch.object(GitWorktreeCreator, '_try_reflink_tree', return_value=False):
+                    creator.run()
+        finally:
+            os.chdir(old_cwd)
+        return self.worktree / 'rust'
+
+    def test_target_is_copied_independently(self):
+        src = self._make_target() / 'debug'
+        dst = self._run() / 'target' / 'debug'
+        self.assertFalse(dst.parent.is_symlink())
+        self.assertFalse(dst.is_symlink())
+        self.assertNotEqual((src / 'app').stat().st_ino, (dst / 'app').stat().st_ino)
+        self.assertEqual((dst / 'app').stat().st_ino, (dst / 'deps' / 'app').stat().st_ino)
+        self.assertEqual((dst / 'app').stat().st_mtime, 1_000_000)
+        self.assertFalse((dst / 'incremental').exists())
+        (dst / 'app').write_text('changed')
+        self.assertEqual((src / 'app').read_text(), 'binary')
+
+    def test_target_seeded_with_real_strategy_ladder(self):
+        self._make_target()
+        dst = self._run(clone=True) / 'target' / 'debug'
+        self.assertEqual((dst / 'app').read_text(), 'binary')
+        self.assertEqual((dst / 'app').stat().st_mtime, 1_000_000)
+
+    def test_sources_are_newer_than_seeded_artifacts(self):
+        target = self._make_target()
+        original = GitWorktreeCreator._seed_cargo_target
+
+        def finish_build_then_seed(creator, src, dst):
+            # Main finishes a build after the worktree checkout.
+            old = 1_000_000
+            os.utime(dst.parent / 'src' / 'main.rs', (old, old))
+            os.utime(target / 'debug' / 'app')
+            return original(creator, src, dst)
+
+        with patch.object(GitWorktreeCreator, '_seed_cargo_target', finish_build_then_seed):
+            crate = self._run()
+        self.assertGreaterEqual((crate / 'src' / 'main.rs').stat().st_mtime_ns,
+                                (crate / 'target' / 'debug' / 'app').stat().st_mtime_ns)
+
+    def test_staged_sources_are_fresh_and_independent(self):
+        self._make_target()
+        main_rs = self.crate / 'src' / 'main.rs'
+        main_rs.write_text('fn main() { staged() }')
+        os.utime(main_rs, (1_000, 1_000))
+        self._git('add', '.')
+        crate = self._run()
+        copy = crate / 'src' / 'main.rs'
+        self.assertEqual(copy.read_text(), 'fn main() { staged() }')
+        self.assertGreater(copy.stat().st_mtime,
+                           (crate / 'target' / 'debug' / 'app').stat().st_mtime)
+        copy.write_text('formatted')
+        self.assertEqual(main_rs.read_text(), 'fn main() { staged() }')
+        self.assertEqual(main_rs.stat().st_mtime, 1_000)
+
+    def test_touch_failure_drops_target_but_keeps_worktree(self):
+        self._make_target()
+        with patch.object(GitWorktreeCreator, '_touch_tracked_files', side_effect=PermissionError):
+            crate = self._run()
+        self.assertTrue((crate / 'Cargo.toml').exists())
+        self.assertFalse((crate / 'target').exists())
+
+    def test_target_dropped_when_build_starts_during_copy(self):
+        target = self._make_target()
+        original = GitWorktreeCreator._copy_cargo_target
+
+        def copy_while_building(creator, src, dst, policy):
+            mode = original(creator, src, dst, policy)
+            (target / 'release').mkdir()
+            (target / 'release' / '.cargo-lock').write_text('')
+            return mode
+
+        with patch.object(GitWorktreeCreator, '_copy_cargo_target', copy_while_building):
+            self.assertFalse((self._run() / 'target').exists())
+
+    def test_base_branch_version_of_toolchain_is_kept(self):
+        self._git('checkout', '-b', 'pinned')
+        (self.crate / 'rust-toolchain.toml').write_text('pinned')
+        self._git('add', '.')
+        self._git('commit', '-m', 'pin')
+        self._git('checkout', '-')
+        (self.crate / 'rust-toolchain.toml').write_text('local')
+        crate = self._run(base_branch='pinned')
+        self.assertEqual((crate / 'rust-toolchain.toml').read_text(), 'pinned')
+
+    def test_target_skipped(self):
+        self._make_target()
+        cases = {
+            '--cargo-target skip': ({'cargo_target': 'skip'}, {}, 2 ** 30),
+            'another cargo target directory': ({}, {'CARGO_TARGET_DIR': '/elsewhere'}, 2 ** 30),
+            'sets another cargo target': ({}, {'CARGO_BUILD_TARGET_DIR': '/elsewhere'}, 2 ** 30),
+            'larger than': ({}, {}, 1),
+        }
+        for number, (label, (kwargs, env, limit)) in enumerate(cases.items(), start=1):
+            with self.subTest(label), patch.dict(os.environ, env), \
+                    patch.object(GitWorktreeCreator, '_CARGO_TARGET_COPY_LIMIT', limit):
+                self.worktree = self.temp_dir / f'worktree-agent-no{number}'
+                with self.assertLogs('create_git_worktree', 'INFO') as logs:
+                    crate = self._run(**kwargs)
+                self.assertTrue(any('Skipping rust/target' in m and label in m for m in logs.output))
+                self.assertTrue((crate / 'Cargo.toml').exists())
+                self.assertFalse((crate / 'target').exists())
+
+    def test_copy_policy_ignores_size_limit(self):
+        self._make_target()
+        with patch.object(GitWorktreeCreator, '_CARGO_TARGET_COPY_LIMIT', 1):
+            self.assertTrue((self._run(cargo_target='copy') / 'target' / 'debug' / 'app').exists())
+
+    def test_target_skipped_while_build_is_running(self):
+        target = self._make_target()
+        nested = target / 'rust-analyzer' / 'x86_64-unknown-linux-gnu' / 'debug'
+        nested.mkdir(parents=True)
+        (nested / '.cargo-lock').write_text('')
+        with open(nested / '.cargo-lock', 'rb') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            self.assertFalse((self._run() / 'target').exists())
+
+    def test_failed_copy_leaves_no_partial_target(self):
+        self._make_target()
+
+        def partial_copytree(src, dst, **kwargs):
+            Path(dst).mkdir()
+            (Path(dst) / 'partial').write_text('x')
+            raise OSError('disk full')
+
+        with patch('create_git_worktree.shutil.copytree', partial_copytree):
+            crate = self._run()
+        self.assertTrue(crate.exists())
+        self.assertFalse((crate / 'target').exists())
+
+    def test_existing_worktree_target_is_kept(self):
+        self._make_target()
+        self._git('worktree', 'add', str(self.worktree))
+        own = self.worktree / 'rust' / 'target'
+        own.mkdir()
+        (own / 'mine').write_text('mine')
+        self._run(worktree=str(self.worktree))
+        self.assertEqual([p.name for p in own.iterdir()], ['mine'])
+
+    def test_non_cargo_target_is_not_seeded_but_searched(self):
+        maven = self.main / 'java' / 'target'
+        (maven / 'node_modules' / 'pkg').mkdir(parents=True)
+        (maven / 'app.jar').write_text('jar')
+        self._run()
+        self.assertFalse((self.worktree / 'java' / 'target' / 'app.jar').exists())
+        self.assertTrue((self.worktree / 'java' / 'target' / 'node_modules' / 'pkg').exists())
+
+    def test_local_cargo_files_are_materialized(self):
+        (self.crate / 'Cargo.lock').write_text('lock')
+        (self.crate / '.cargo').mkdir()
+        (self.crate / '.cargo' / 'config.toml').write_text('[build]')
+        (self.main / 'config.toml').write_text('unrelated')
+        crate = self._run()
+        self.assertEqual((crate / '.cargo' / 'config.toml').read_text(), '[build]')
+        self.assertFalse((self.worktree / 'config.toml').exists())
+        for name, original in (('Cargo.lock', 'lock'), ('.cargo/config.toml', '[build]')):
+            (crate / name).write_text('changed')
+            self.assertEqual((self.crate / name).read_text(), original)
+
+    def test_staged_cargo_lock_is_not_hard_linked(self):
+        (self.crate / 'Cargo.lock').write_text('lock')
+        self._git('add', '-f', 'rust/Cargo.lock')
+        crate = self._run()
+        (crate / 'Cargo.lock').write_text('changed')
+        self.assertEqual((self.crate / 'Cargo.lock').read_text(), 'lock')
+
+    def test_cargo_lock_without_manifest_is_skipped(self):
+        (self.main / 'new-crate').mkdir()
+        (self.main / 'new-crate' / 'Cargo.lock').write_text('lock')
+        self._run()
+        self.assertFalse((self.worktree / 'new-crate').exists())
 
 
 class TestClaudeHookMode(unittest.TestCase):

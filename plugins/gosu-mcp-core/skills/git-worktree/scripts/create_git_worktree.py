@@ -28,6 +28,7 @@ Usage:
 
 import argparse
 import ctypes
+import fcntl
 import json
 import os
 import pwd
@@ -290,6 +291,9 @@ class GitWorktreeCreator:
         """
         if _try_clonefile(src, dst):
             return 'cloned'
+        if self._is_cargo_local_file(Path(src)):
+            shutil.copy2(src, dst)
+            return 'copied'
         try:
             os.link(src, dst)
             return 'linked'
@@ -439,12 +443,43 @@ class GitWorktreeCreator:
     # treated as read-mostly by worktree agents.
     _DEP_DIR_NAMES = frozenset({'node_modules', 'vendor', '.venv'})
     # Single files — cloned or hard-linked.
-    _IGNORED_FILE_NAMES = frozenset({'.env', 'go.work', 'go.work.sum'})
+    _IGNORED_FILE_NAMES = frozenset({
+        '.env', 'go.work', 'go.work.sum',
+    })
+    # Local Rust files. Always real copies, because cargo and editors rewrite
+    # them in place and a hard link would leak the change to the main workspace.
+    _CARGO_LOCAL_FILE_NAMES = frozenset({'Cargo.lock', 'rust-toolchain', 'rust-toolchain.toml'})
+    # Local cargo settings, matched only directly inside a ``.cargo`` directory
+    # because the names alone are too generic.
+    _CARGO_CONFIG_NAMES = frozenset({'config.toml', 'config'})
+    # Largest cargo ``target`` dir that ``--cargo-target auto`` copies for real
+    # when the filesystem has no copy-on-write support.
+    _CARGO_TARGET_COPY_LIMIT = 2 * 1024 ** 3
+
+    @staticmethod
+    def _is_cargo_target(path):
+        """Return True when ``path`` is a build directory created by cargo.
+
+        ``target`` is a common name (Maven, sbt, plain source folders), so
+        require cargo's own marker file and a manifest next to the directory.
+        """
+        return (
+            path.name == 'target'
+            and (path / '.rustc_info.json').is_file()
+            and (path.parent / 'Cargo.toml').is_file()
+        )
+
+    def _is_cargo_local_file(self, path):
+        """Return True for ``Cargo.lock``, rust-toolchain and ``.cargo/config.toml`` files."""
+        return path.name in self._CARGO_LOCAL_FILE_NAMES or (
+            path.parent.name == '.cargo' and path.name in self._CARGO_CONFIG_NAMES
+        )
 
     def _enumerate_ignored_targets(self, all_names):
         """Find candidate ignored files/dirs at workspace root and up to depth 5.
 
-        Returns a list of absolute source paths whose basename is in ``all_names``.
+        Returns a list of absolute source paths whose basename is in ``all_names``,
+        plus cargo ``target`` directories and local Rust files.
         Limiting traversal depth avoids the cost of a full workspace walk while 
         supporting nested architectures like deep monorepos.
         """
@@ -468,8 +503,12 @@ class GitWorktreeCreator:
                         except OSError:
                             pass
 
-                        if entry.name in all_names:
-                            p = Path(entry.path)
+                        p = Path(entry.path)
+                        if (
+                            entry.name in all_names
+                            or (is_dir and self._is_cargo_target(p))
+                            or (not is_dir and self._is_cargo_local_file(p))
+                        ):
                             if p not in seen:
                                 seen.add(p)
                                 targets.append(p)
@@ -526,11 +565,191 @@ class GitWorktreeCreator:
                     tracked.add(target)
         return tracked
 
+    def _cargo_target_ignore(self, directory, names):
+        """``copytree`` ignore callback: skip cargo's incremental caches.
+
+        They only speed up rebuilds of workspace crates and can be very large.
+        """
+        if 'incremental' in names and ('build' in names or 'deps' in names):
+            return {'incremental'}
+        return set()
+
+    def _exceeds_size(self, src_dir, limit):
+        """Return True when the files to copy from ``src_dir`` exceed ``limit`` bytes."""
+        total = 0
+        seen_inodes = set()
+        for root, dirs, files in os.walk(src_dir):
+            ignored = self._cargo_target_ignore(root, dirs + files)
+            dirs[:] = [d for d in dirs if d not in ignored]
+            for name in files:
+                try:
+                    st = os.lstat(os.path.join(root, name))
+                except OSError:
+                    continue
+                if st.st_nlink > 1:
+                    if st.st_ino in seen_inodes:
+                        continue
+                    seen_inodes.add(st.st_ino)
+                total += st.st_size
+                if total > limit:
+                    return True
+        return False
+
+    @staticmethod
+    def _try_reflink_tree(src_dir, dst_dir):
+        """Copy ``src_dir`` copy-on-write with GNU cp (Btrfs, XFS, ...).
+
+        One small file is probed first, so an unsupported filesystem costs a
+        single failed call. Returns True on success; otherwise ``dst_dir`` may
+        be left partially written.
+        """
+        if sys.platform == 'darwin' or not shutil.which('cp'):
+            return False
+        dst_dir.mkdir()
+        for source in (f'{src_dir}/.rustc_info.json', f'{src_dir}/.'):
+            result = subprocess.run(
+                ['cp', '-a', '--reflink=always', source, str(dst_dir)],
+                capture_output=True, text=True,
+            )
+            if result.returncode != 0:
+                logger.debug(f"reflink copy of {source} failed: {result.stderr.strip()[:500]}")
+                return False
+        return True
+
+    @staticmethod
+    def _cargo_lock_paths(target_dir):
+        """Return cargo's lock files, up to ``target/<tool>/<triple>/<profile>/``."""
+        return {
+            path
+            for pattern in ('*/.cargo*lock', '*/*/.cargo*lock', '*/*/*/.cargo*lock')
+            for path in target_dir.glob(pattern)
+        }
+
+    def _seed_cargo_target(self, src, dst):
+        """Seed the worktree's cargo ``target`` so dependencies are not rebuilt.
+
+        Never symlinks or hard-links: cargo rewrites files in ``target`` in
+        place and locks it during builds, so sharing would corrupt or block the
+        main workspace. Tries a copy-on-write clone, then a real copy (without
+        incremental caches). Modification times are preserved because cargo
+        uses them to decide what is fresh.
+
+        Returns a mode string, or None when seeding is skipped.
+        """
+        policy = getattr(self.args, 'cargo_target', 'auto')
+        rel_path = src.relative_to(self.main_workspace)
+        reason = None
+        if policy == 'skip':
+            reason = '--cargo-target skip'
+        elif os.environ.get('CARGO_TARGET_DIR') or os.environ.get('CARGO_BUILD_TARGET_DIR'):
+            reason = 'the environment sets another cargo target directory'
+        elif self.args.worktree:
+            reason = 'an existing worktree keeps its own build state'
+        elif not (dst.parent / 'Cargo.toml').is_file():
+            reason = 'no Cargo.toml next to it in the worktree'
+        elif os.path.lexists(dst):
+            reason = 'it already exists in the worktree'
+        if reason:
+            logger.info(f"Skipping {rel_path}: {reason}")
+            return None
+
+        lock_files = []
+        try:
+            # Hold cargo's own build locks (shared, non-blocking): a running
+            # build would give us a half-written copy.
+            lock_paths = self._cargo_lock_paths(src)
+            for lock_path in lock_paths:
+                lock_file = open(lock_path, 'rb')
+                lock_files.append(lock_file)
+                try:
+                    fcntl.flock(lock_file, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    logger.info(f"Skipping {rel_path}: a cargo build is running in it")
+                    return None
+                except OSError as e:
+                    logger.debug(f"Cannot lock {lock_path}: {e}")
+
+            mode = self._copy_cargo_target(src, dst, policy)
+            if mode and self._cargo_lock_paths(src) - lock_paths:
+                # A build of a new profile was not blocked by the locks above.
+                logger.info(f"Skipping {rel_path}: a cargo build started during the copy")
+                self._clear_dst(dst)
+                return None
+            return mode
+        except Exception:
+            # A partial target directory is worse than none.
+            self._clear_dst(dst)
+            raise
+        finally:
+            for lock_file in lock_files:
+                lock_file.close()
+
+    def _copy_cargo_target(self, src, dst, policy):
+        """Clone or copy ``src`` to ``dst``; returns a mode string or None if too large."""
+        if _try_clonefile(src, dst) or self._try_reflink_tree(src, dst):
+            return 'cargo-target-cloned'
+        self._clear_dst(dst)
+
+        if policy == 'auto' and self._exceeds_size(src, self._CARGO_TARGET_COPY_LIMIT):
+            limit_gib = self._CARGO_TARGET_COPY_LIMIT / 1024 ** 3
+            logger.info(
+                f"Skipping {src.relative_to(self.main_workspace)}: larger than {limit_gib:g} GiB and the filesystem has no "
+                f"copy-on-write support (use --cargo-target copy to copy it anyway)"
+            )
+            return None
+
+        # Cargo hard-links final artifacts inside target; keep those links
+        # within the copy instead of duplicating the data.
+        copied = {}
+
+        def copy_file(src_file, dst_file):
+            st = os.stat(src_file)
+            key = (st.st_dev, st.st_ino)
+            if key in copied:
+                os.link(copied[key], dst_file)
+            else:
+                shutil.copy2(src_file, dst_file)
+                if st.st_nlink > 1:
+                    copied[key] = dst_file
+            return dst_file
+
+        shutil.copytree(src, dst, symlinks=True, copy_function=copy_file,
+                        ignore=self._cargo_target_ignore)
+        return 'cargo-target-copied'
+
+    def _touch_tracked_files(self):
+        """Mark all checked-out files as modified now.
+
+        Cargo compares modification times only. If the main workspace finished
+        a build after this worktree was checked out, the seeded artifacts would
+        look newer than the worktree's sources and cargo would silently run
+        code built from the main workspace. Touching the sources forces the
+        workspace crates to rebuild; registry dependencies stay fresh.
+        """
+        result = subprocess.run(
+            ['git', 'ls-files', '-z'], cwd=self.worktree_dir, capture_output=True, check=True,
+        )
+        for name in result.stdout.split(b'\x00'):
+            if not name:
+                continue
+            path = os.path.join(os.fsencode(self.worktree_dir), name)
+            try:
+                os.utime(path, follow_symlinks=False)
+            except FileNotFoundError:
+                continue
+
     def _materialize_ignored_target(self, src):
         """Materialize one ignored file/dir into the worktree; returns mode string."""
         rel_path = src.relative_to(self.main_workspace)
         dst = self.worktree_dir / rel_path
         name = src.name
+        if self._is_cargo_target(src):
+            return self._seed_cargo_target(src, dst)
+        if self._is_cargo_local_file(src) and os.path.lexists(dst):
+            # The branch or the existing worktree has its own version.
+            return None
+        if name == 'Cargo.lock' and not (dst.parent / 'Cargo.toml').is_file():
+            return None
         dst.parent.mkdir(parents=True, exist_ok=True)
         if name in self._CACHE_DIR_NAMES and src.is_dir():
             self._symlink_dir(src, dst)
@@ -552,8 +771,11 @@ class GitWorktreeCreator:
           - Dependency trees (``node_modules``, ``vendor``, ``.venv``) go
             through the ``_link_tree`` ladder with per-package symlinks
             enabled: clonefile → symlink-children → cp -al → copy.
-          - Single files (``.env``, ``go.work``, ``go.work.sum``) are cloned
-            or hard-linked, falling back to copy on cross-device errors.
+          - Single files (``.env``, ``go.work``, ``go.work.sum``) are
+            cloned or hard-linked, falling back to copy on cross-device
+            errors. Local Rust files are never hard-linked.
+          - Cargo ``target`` dirs are cloned or copied, never linked; see
+            ``_seed_cargo_target``.
           - Targets are materialized concurrently: they are never nested in
             one another (the enumeration walk stops at a match) and each
             writes a distinct destination, so per-target work — dominated by
@@ -573,6 +795,7 @@ class GitWorktreeCreator:
             return
 
         counts = {}
+        seeded_targets = []
         failed = 0
         max_workers = min(len(targets), os.cpu_count() or 4)
         with ThreadPoolExecutor(max_workers=max_workers) as pool:
@@ -584,10 +807,21 @@ class GitWorktreeCreator:
                     mode = future.result()
                     if mode:
                         counts[mode] = counts.get(mode, 0) + 1
+                        if mode.startswith('cargo-target-'):
+                            seeded_targets.append(self.worktree_dir / rel_path)
                         logger.debug(f"{mode}: {rel_path}")
                 except Exception as e:
                     failed += 1
                     logger.warning(f"Failed to materialize {rel_path}: {e}")
+
+        if seeded_targets:
+            try:
+                self._touch_tracked_files()
+            except (OSError, subprocess.SubprocessError) as e:
+                # Without newer sources, cargo could run the main workspace's code.
+                logger.warning(f"Failed to touch sources, dropping seeded cargo targets: {e}")
+                for target in seeded_targets:
+                    self._clear_dst(target)
 
         if counts or failed:
             summary = ", ".join(f"{count} {mode}" for mode, count in sorted(counts.items()))
@@ -647,7 +881,7 @@ class GitWorktreeCreator:
         """Verify that the worktree is functional.
 
         Intentionally lightweight: ``git status`` confirms the worktree is wired
-        up. ``go.work`` / ``package.json`` get presence-only checks — we used to
+        up. ``go.work`` / ``package.json`` / ``Cargo.toml`` get presence-only checks — we used to
         run ``go work sync`` here but it hits the network and can take seconds
         on cold caches, which dominates the post-create wall time for Go repos.
         The hard-linked module cache already gives us the artifacts we need.
@@ -663,6 +897,9 @@ class GitWorktreeCreator:
 
             if (self.worktree_dir / 'package.json').exists():
                 logger.info("Node project detected (package.json present)")
+
+            if (self.worktree_dir / 'Cargo.toml').exists():
+                logger.info("Rust project detected (Cargo.toml present)")
 
         except Exception as e:
             logger.error(f"Worktree verification failed: {e}")
@@ -736,6 +973,35 @@ class GitWorktreeCreator:
         self._workspace_changes_cache = (staged, modified, untracked)
         return self._workspace_changes_cache
 
+    def _is_cargo_repo(self):
+        """Return True when the main workspace has a non-ignored ``Cargo.toml``."""
+        result = subprocess.run(
+            ['git', 'ls-files', '--cached', '--others', '--exclude-standard', '--',
+             'Cargo.toml', '*/Cargo.toml'],
+            cwd=self.main_workspace, capture_output=True, text=True,
+        )
+        return bool(result.stdout.strip())
+
+    @staticmethod
+    def _copy_file_fresh(src, dst):
+        """Copy a file as an independent inode with the current modification time."""
+        if not _try_clonefile(src, dst):
+            shutil.copy2(src, dst, follow_symlinks=False)
+        os.utime(dst, follow_symlinks=False)
+        return dst
+
+    def _copy_user_path_fresh(self, src, dst):
+        """Copy a user file or directory without sharing inodes with the main workspace."""
+        self._clear_dst(dst)
+        if src.is_dir() and not src.is_symlink():
+            def ignore(directory, names):
+                return {n for n in names if self._is_cargo_target(Path(directory) / n)}
+            shutil.copytree(src, dst, symlinks=True, ignore=ignore,
+                            copy_function=self._copy_file_fresh)
+        else:
+            self._copy_file_fresh(src, dst)
+        return 'copied'
+
     def _materialize_workspace_files(self, rel_paths, label):
         """Materialize a list of repo-relative paths into the worktree.
 
@@ -745,7 +1011,14 @@ class GitWorktreeCreator:
         logged at INFO. Never uses the symlink-children strategy — these are
         user-code paths the agent will edit, and edits through a symlink
         would mutate the main workspace.
+
+        In cargo repos every file is an independent copy with a fresh mtime:
+        rustfmt rewrites sources in place, and sources older than a seeded
+        ``target`` would make cargo reuse the main workspace's artifacts.
         """
+        if not rel_paths:
+            return
+        cargo_repo = self._is_cargo_repo()
         cloned = linked = copied = skipped = 0
         for rel_path in rel_paths:
             src = self.main_workspace / rel_path
@@ -754,7 +1027,9 @@ class GitWorktreeCreator:
                 continue
             try:
                 dst.parent.mkdir(parents=True, exist_ok=True)
-                if src.is_dir():
+                if cargo_repo:
+                    mode = self._copy_user_path_fresh(src, dst)
+                elif src.is_dir():
                     mode = self._link_tree(src, dst)
                 else:
                     self._clear_dst(dst)
@@ -883,6 +1158,7 @@ def _claude_hook_worktree_create(payload):
         worktree_parent_dir=str(Path(repo_root).parent),
         verbose=False,
         cwd_override=repo_root,
+        cargo_target='auto',
     )
 
     # Required: copy_staged_files/copy_non_staged_modified_files/copy_untracked_files
@@ -1064,6 +1340,9 @@ def main():
     parser.set_defaults(copy_modified=False)
     parser.add_argument('--copy-untracked', dest='copy_untracked', action='store_true', help='copy untracked files in worktree')
     parser.set_defaults(copy_untracked=False)
+    parser.add_argument('--cargo-target', choices=('auto', 'copy', 'skip'), default='auto',
+                        help='How to seed Rust target directories: auto (copy-on-write clone, or a real copy up to 2 GiB), '
+                             'copy (no size limit), skip (default: auto)')
     # Add new argument for worktree parent directory
     parser.add_argument('--worktree-parent-dir',
         default=str(Path.cwd().parent),
