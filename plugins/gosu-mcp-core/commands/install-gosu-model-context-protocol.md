@@ -52,25 +52,29 @@ When $ARGUMENTS contains `--help`, `-h`, or `--usage`, print the usage instructi
     - `~/.gosu/gosu-mcp-server-darwin-arm64`
     - `~/.gosu/gosu-mcp-server-linux-amd64`
     - `~/.gosu/gosu-mcp-server-linux-arm64`
-  - Copy the selected binary to `~/.gosu/gosu-mcp-server`
+  - Move the selected binary to `~/.gosu/gosu-mcp-server` with `mv -f`, not `cp`: `cp` fails with "Text file busy" while the server is running
   - Apply executable permissions: `chmod +x ~/.gosu/gosu-mcp-server`
   - If the detected platform is `darwin` (MacOS), remove quarantine and ad-hoc sign the binary to allow it to run:
     - Run: `xattr -d com.apple.quarantine ~/.gosu/gosu-mcp-server` (ignore errors if xattr is missing or fails)
     - Run: `codesign --force --deep --sign - ~/.gosu/gosu-mcp-server`
   - Verify the installed binary exists and is executable with `test -x ~/.gosu/gosu-mcp-server`
   - Clean up the unneeded platform-specific binaries: `rm -f ~/.gosu/gosu-mcp-server-darwin-amd64 ~/.gosu/gosu-mcp-server-darwin-arm64 ~/.gosu/gosu-mcp-server-linux-amd64 ~/.gosu/gosu-mcp-server-linux-arm64`
-  - If unzip, copy, or chmod fails, display the exact error output and stop
+  - If unzip, move, or chmod fails, display the exact error output and stop
 
   **Phase 3: Configure Claude MCP**
-  - Execute the MCP registration command: `claude mcp add gosu --scope user --env GITHUB_PERSONAL_ACCESS_TOKEN=$(gh auth token) -- ~/.gosu/gosu-mcp-server stdio`
+  - Execute this MCP registration command exactly as written, with the single quotes:
+    ```bash
+    claude mcp add gosu --scope user -- sh -c 'PATH="$PATH:/opt/homebrew/bin:/usr/local/bin:$HOME/.local/bin"; GITHUB_PERSONAL_ACCESS_TOKEN=$(gh auth token) || exit 1; export GITHUB_PERSONAL_ACCESS_TOKEN; exec "$HOME/.gosu/gosu-mcp-server" stdio'
+    ```
+  - It stores no token: `gh` replaces its token every few hours, so the server asks `gh` for the current one at each start. Never pass the token with `--env`.
   - Capture the command output and analyze the response
   - If the output says "MCP server gosu already exists" (in local or user config), do not treat that as success yet
     - Remove the existing user-scoped entry with `claude mcp remove gosu --scope user`
-    - Then run the same `claude mcp add gosu --scope user --env GITHUB_PERSONAL_ACCESS_TOKEN=$(gh auth token) -- ~/.gosu/gosu-mcp-server stdio` command again
+    - Then run the same `claude mcp add` command again
     - If removal or the second add fails, display the full error output and stop
   - Treat only a successful add or re-add as success
   - After a successful add/update attempt, verify with `claude mcp list` to confirm `gosu` is listed among installed MCP servers
-    - A healthy entry should reference `~/.gosu/gosu-mcp-server stdio` and show a connected status
+    - A healthy entry should reference `.gosu/gosu-mcp-server" stdio` and show a connected status
     - Run `claude mcp list` from the user's project folder, not from the plugin directory: in an untrusted folder it shows "Not checked (folder not trusted)" instead of the real status
     - If `gosu` is listed with a failed status, report the failure output and remind the user to confirm the binary at `~/.gosu/gosu-mcp-server` is executable
   - When a successful MCP connection is confirmed:

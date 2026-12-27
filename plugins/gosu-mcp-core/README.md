@@ -291,6 +291,10 @@ cargo check --workspace --locked  # for Rust projects
 3. Restart Claude Code
 4. Try manual run: `GITHUB_PERSONAL_ACCESS_TOKEN=$(gh auth token) ~/.gosu/gosu-mcp-server stdio`
 
+**Problem:** GitHub tools fail with an authentication error after some hours
+
+`gh` replaces its token every few hours, and the server reads it only when it starts. Reconnect `gosu` with `/mcp`, or restart Claude Code. If that does not help, the server was registered by a version before 1.0.49, which stored a fixed token: run `/gosu-mcp-core:install-gosu-model-context-protocol --update` once.
+
 ### MacOS Security Restrictions
 
 **Problem:** MacOS blocks the server from running due to quarantine or codesign issues ("killed" error)
