@@ -68,7 +68,8 @@ if [ ! -f ~/.gosu/"$BINARY_NAME" ]; then
 fi
 
 echo "Installing binary..."
-cp ~/.gosu/"$BINARY_NAME" ~/.gosu/gosu-mcp-server
+# mv and not cp: cp fails with "Text file busy" while the server is running
+mv -f ~/.gosu/"$BINARY_NAME" ~/.gosu/gosu-mcp-server
 chmod +x ~/.gosu/gosu-mcp-server
 
 # Verify the installed binary is executable
@@ -84,19 +85,28 @@ echo -e "${GREEN}Binary installed successfully to ~/.gosu/gosu-mcp-server.${NC}"
 # Phase 3: Configure Claude MCP
 echo "Configuring Claude MCP..."
 
-# Get GitHub token
-if [ -z "$GH_TOKEN" ]; then
-    GH_TOKEN=$(gh auth token 2>/dev/null || true)
-fi
+# With a token from GH_TOKEN, store that token. Otherwise store no token: gh replaces its own token every few
+# hours, so the server asks gh for the current one at each start. The extra PATH entries are for apps that do not
+# start with the PATH of the shell. Do not use ${...} in LAUNCH_COMMAND, Claude expands it in the MCP config.
+# shellcheck disable=SC2016
+LAUNCH_COMMAND='PATH="$PATH:/opt/homebrew/bin:/usr/local/bin:$HOME/.local/bin"; GITHUB_PERSONAL_ACCESS_TOKEN=$(gh auth token) || exit 1; export GITHUB_PERSONAL_ACCESS_TOKEN; exec "$HOME/.gosu/gosu-mcp-server" stdio'
 
-if [ -z "$GH_TOKEN" ]; then
+add_gosu_mcp() {
+    if [ -n "$GH_TOKEN" ]; then
+        claude mcp add gosu --scope user --env GITHUB_PERSONAL_ACCESS_TOKEN="$GH_TOKEN" -- ~/.gosu/gosu-mcp-server stdio 2>&1
+    else
+        claude mcp add gosu --scope user -- sh -c "$LAUNCH_COMMAND" 2>&1
+    fi
+}
+
+if [ -z "$GH_TOKEN" ] && ! gh auth token &>/dev/null; then
     echo -e "${RED}Error: Could not retrieve GitHub token. Set GH_TOKEN environment variable or run 'gh auth login'.${NC}"
     exit 1
 fi
 
 # We use set +e temporarily because 'claude mcp add' might return a non-zero exit code if it already exists or fails
 set +e
-ADD_OUTPUT=$(claude mcp add gosu --scope user --env GITHUB_PERSONAL_ACCESS_TOKEN="$GH_TOKEN" -- ~/.gosu/gosu-mcp-server stdio 2>&1)
+ADD_OUTPUT=$(add_gosu_mcp)
 ADD_STATUS=$?
 set -e
 
@@ -104,9 +114,9 @@ set -e
 if echo "$ADD_OUTPUT" | grep -q "already exists"; then
     echo "Existing Gosu MCP configuration found. Updating..."
     claude mcp remove gosu --scope user &>/dev/null || true
-    
+
     set +e
-    ADD_OUTPUT=$(claude mcp add gosu --scope user --env GITHUB_PERSONAL_ACCESS_TOKEN="$GH_TOKEN" -- ~/.gosu/gosu-mcp-server stdio 2>&1)
+    ADD_OUTPUT=$(add_gosu_mcp)
     ADD_STATUS=$?
     set -e
 fi
