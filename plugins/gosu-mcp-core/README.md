@@ -61,7 +61,7 @@ Review my TypeScript service class in src/services/user.service.ts for best prac
 - When reviewing test files
 - To ensure code follows best practices and idioms
 
-**Universal linter:** when `~/.gosu/settings.json` has `"enable_universal_linter": true` and `~/.gosu/rules.json` has at least one enabled rule, the agent also scans the files under review with the `universal_lint` MCP tool, verifies the findings and includes the confirmed ones in its review. The linter sends the code of these files to the configured provider (TypeSafe or Gemini). The agent may correct an existing rule when it causes wrong results (for example, make its description more precise) and reports every change. It never adds, removes or disables rules. The rules in `~/.gosu/rules.json` apply to all your projects.
+**Universal linter:** when `~/.gosu/settings.json` has `"enable_universal_linter": true` and the `list_lint_rules` MCP tool is available and returns at least one enabled rule, the agent also scans the files under review with the `universal_lint` MCP tool, verifies the findings and includes the confirmed ones in its review. The linter sends the code of these files to the configured provider (TypeSafe or Gemini). The agent may correct an existing rule when it causes wrong results (for example, make its description more precise) and reports every change. It never adds, removes or disables rules. The rules in `~/.gosu/rules.json` apply to all your projects.
 
 #### gosu-test-runner
 
