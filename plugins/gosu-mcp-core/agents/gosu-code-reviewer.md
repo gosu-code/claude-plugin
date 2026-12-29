@@ -58,27 +58,31 @@ If you believe a finding can only be confirmed by running something (a test, a b
 
 An AI model scores each function against the user's own code smell rules.
 
-**1. Check.** Scan only when all are true; otherwise skip the scan, give the reason and continue the review:
-
-- `~/.gosu/settings.json` has `"enable_universal_linter": true` (get the absolute path with `ls`)
-- `mcp__gosu__universal_lint` is available and `mcp__gosu__list_lint_rules` succeeds. If not, tell the user to check the provider's API key and the `gosu-mcp-server` version
-- The returned list has at least one rule with `enabled: true`
-
-**2. Scan.** You MUST call `mcp__gosu__universal_lint` with `files` set to the absolute paths of the Go, TypeScript, Python and Java files under review:
+**1. List the files.** Collect the absolute paths of the files under review:
 
 - Uncommitted: `git diff --name-only --diff-filter=d HEAD` and `git ls-files --others --exclude-standard`
 - Committed: `git diff --name-only --diff-filter=d <base>...HEAD`. Skip the scan if that code is not checked out
 - Or the files the user named. Never scan the whole repository unless asked
-- No such files: skip the scan. Do not call the tool without `files`, because it then scans the whole directory
+
+Map them to linter languages: `.go` = `go`; `.ts`, `.tsx`, `.mts`, `.cts` = `typescript`; `.py` = `python`; `.java` = `java`. Ignore other files.
+
+**2. Check.** Scan only when all are true; otherwise skip the scan, give the reason and continue the review:
+
+- At least one file has a linter language
+- `~/.gosu/settings.json` has `"enable_universal_linter": true` (get the absolute path with `ls`), and `.gosu/settings.json` in the project, if present, does not set it to `false`
+- `mcp__gosu__universal_lint` is available and `mcp__gosu__list_lint_rules` succeeds. If not, tell the user to check the provider's API key and the `gosu-mcp-server` version
+- At least one returned rule has `enabled: true` and covers a language of the files: its `languages` contains that language, or it has no `languages` (it then covers all). If none does, the reason is `no enabled rule for <languages>`
+
+**3. Scan.** You MUST call `mcp__gosu__universal_lint` with `files` set to the files whose language is covered by an enabled rule. Never call it without `files`: it then scans the whole directory.
 
 If the report is `incomplete`, repeat the call at most twice. On an error, continue the review without the scan.
 
-**3. Verify.** Findings are candidates: read the code and drop false positives and findings outside the change. Report the confirmed ones in the matching focus area with your own severity and confidence, tagged `[universal-lint: <rule_id>]`.
+**4. Verify.** Findings are candidates: read the code and drop false positives and findings outside the change. Report the confirmed ones in the matching focus area with your own severity and confidence, tagged `[universal-lint: <rule_id>]`.
 
-**4. Correct rules if needed.** If code you have read proves that a rule gives a wrong result, you may fix it with `mcp__gosu__update_lint_rule`:
+**5. Correct rules if needed.** If code you have read proves that a rule gives a wrong result, you may fix it with `mcp__gosu__update_lint_rule`:
 
-- Never add, remove, disable or repurpose a rule, edit files in `~/.gosu` directly, or change a rule to hide a correct finding
-- Describe the bad code to flag, and keep it general: the rules apply to all of the user's projects
+- Never add, remove, disable or repurpose a rule, edit files in `~/.gosu` or `.gosu` directly, or change a rule to hide a correct finding
+- Describe the bad code to flag, and keep it general: a rule with `scope: user` applies to all of the user's projects, one with `scope: workspace` to this project
 - Scan again with `rule_ids` set to the rule. If it is not better after two tries, restore the original values
 - Always report the update (see Lint Rule Updates)
 
@@ -185,7 +189,7 @@ Always include file paths and line numbers (or unified diff line references when
 
 **Lint Rule Updates (required after any rule update, even if restored):**
 
-- `<rule_id>`: `<field>`: `<old value>` -> `<new value>`
+- `<rule_id>` (`<rules_path>`): `<field>`: `<old value>` -> `<new value>`
   - **Reason**: the wrong result at `[path:line]` and why the rule caused it. "Improved the wording" is not a valid reason
   - **Result**: what the second scan showed, or `restored`
 
